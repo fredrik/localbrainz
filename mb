@@ -14,6 +14,8 @@ ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 UPSTREAM=$ROOT/musicbrainz-docker
 TOKEN_FILE=$ROOT/secrets/metabrainz_access_token
 BASE_URL_DEFAULT=https://data.metabrainz.org/pub/musicbrainz
+UNIT=localbrainz.service
+UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 
 die() { echo "mb: $*" >&2; exit 1; }
 info() { echo "mb: $*" >&2; }
@@ -37,16 +39,28 @@ load_env() {
   # Paths referenced from compose files. Relative paths in any compose file
   # resolve against the directory of the first one (the submodule), so
   # everything that lives in this repository is passed as an absolute path.
-  export LOCALBRAINZ_ROOT=$ROOT
   export METABRAINZ_ACCESS_TOKEN_PATH=$TOKEN_FILE
+  export MUSICBRAINZ_CRONTAB_PATH=$ROOT/conf/replication.cron
 
   local files=(
     "$UPSTREAM/docker-compose.yml"
     "$ROOT/compose/localbrainz.yml"
+    # The indexer follows database changes and updates the search indexes.
+    "$UPSTREAM/compose/live-indexing-search.yml"
   )
+  # Replication needs a MetaBrainz access token. It is switched on by the
+  # presence of the token file (./mb token), off otherwise.
+  if replication_enabled; then
+    files+=(
+      "$UPSTREAM/compose/replication-token.yml"
+      "$UPSTREAM/compose/replication-cron.yml"
+    )
+  fi
   COMPOSE_FILE=$(IFS=:; echo "${files[*]}")
   export COMPOSE_FILE
 }
+
+replication_enabled() { [[ -s $TOKEN_FILE ]]; }
 
 compose() {
   (cd "$UPSTREAM" && exec podman-compose "$@")
@@ -66,6 +80,13 @@ require_running() {
   for svc in "$@"; do
     is_running "$svc" || die "service '$svc' is not running; run: ./mb up"
   done
+}
+
+# Base URL of the web server as seen from this host.
+web_url() {
+  local addr=${MUSICBRAINZ_DOCKER_HOST_IPADDRCOL%:}
+  [[ -z $addr || $addr == 0.0.0.0 ]] && addr=127.0.0.1
+  echo "http://$addr:$MUSICBRAINZ_WEB_SERVER_PORT"
 }
 
 wait_for_db() {
@@ -91,16 +112,27 @@ wait_for_search() {
   die "Solr did not become ready within 6 minutes"
 }
 
+# Wait until the web service answers a database-backed request.
+wait_for_web() {
+  local i url
+  url="$(web_url)/ws/2/genre/all?limit=1&fmt=json"
+  for ((i = 0; i < 150; i++)); do
+    curl -fsS -o /dev/null --max-time 10 "$url" 2>/dev/null && return 0
+    sleep 2
+  done
+  die "the web service at $(web_url) did not answer within 5 minutes; see: ./mb logs musicbrainz"
+}
+
 # psql against the mirror database, as the musicbrainz superuser.
 psql_mb() { podman exec -i "$(ctr db)" psql -X -U musicbrainz -d musicbrainz_db "$@"; }
 
 db_exists() {
   [[ $(podman exec "$(ctr db)" psql -X -U musicbrainz -d postgres -Atc \
-    "SELECT 1 FROM pg_database WHERE datname = 'musicbrainz_db'") == 1 ]]
+    "SELECT 1 FROM pg_database WHERE datname = 'musicbrainz_db'" 2>/dev/null) == 1 ]]
 }
 
-# Run a one-off command in a fresh container of the musicbrainz service.
-run_musicbrainz() { compose run --rm --no-deps -T musicbrainz "$@"; }
+# Run a one-off command in a fresh container of a compose service.
+run_once() { compose run --rm --no-deps -T "$@"; }
 
 # --- data ----------------------------------------------------------------------
 
@@ -156,7 +188,7 @@ fetch_target() {
       ;;
   esac
   podman image exists "$image" || die "image $image not found; run: ./mb build"
-  podman volume exists "$volume" || die "volume $volume not found; run: ./mb up"
+  podman volume exists "$volume" || die "volume $volume not found; run: ./mb compose up -d db search valkey"
   info "fetching $target snapshot $timestamp into volume $volume"
   podman run --rm --name "${COMPOSE_PROJECT_NAME}_fetch_$target" \
     --volume "$volume:$mountpoint" \
@@ -200,10 +232,10 @@ cmd_import_db() {
   fi
 
   info "importing the database dump (this takes a while)"
-  run_musicbrainz createdb.sh
+  run_once musicbrainz createdb.sh
 
   info "building materialized tables"
-  run_musicbrainz bash -c \
+  run_once musicbrainz bash -c \
     'carton exec -- ./admin/BuildMaterializedTables --database=MAINTENANCE all'
 }
 
@@ -217,13 +249,228 @@ cmd_load_search() {
 # Create the sir schema and the trigger that queues replicated changes for the
 # indexer. Idempotent.
 cmd_sir_setup() {
-  require_running db indexer
+  require_running db
+  db_exists || die "database musicbrainz_db does not exist; run: ./mb import-db"
   if [[ $(psql_mb -Atc "SELECT 1 FROM pg_namespace WHERE nspname = 'sir'") == 1 ]]; then
     info "sir schema already installed"
     return
   fi
   info "installing the sir schema and trigger"
-  podman exec "$(ctr indexer)" python -m sir setup
+  run_once indexer python -m sir setup
+}
+
+cmd_prune_dumps() {
+  local p=$COMPOSE_PROJECT_NAME
+  info "removing downloaded dump files and archives"
+  podman run --rm \
+    --volume "${p}_dbdump:/media/dbdump" \
+    --volume "${p}_solrdump:/var/cache/musicbrainz/solr-backups" \
+    --entrypoint bash "localhost/${p}_musicbrainz" -c '
+      shopt -s nullglob
+      rm -rf /media/dbdump/tmp /media/dbdump/*.tar.* \
+             /var/cache/musicbrainz/solr-backups/*.tar.zst
+      du -sh /media/dbdump /var/cache/musicbrainz/solr-backups'
+}
+
+cmd_bootstrap() {
+  local import_args=()
+  case "${1:-}" in
+    "") ;;
+    --recreate) import_args=(--recreate) ;;
+    *) die "usage: ./mb bootstrap [--recreate]" ;;
+  esac
+
+  compose build
+  compose up -d db valkey search
+  wait_for_db
+  if db_exists && [[ ${#import_args[@]} -eq 0 ]]; then
+    die "the mirror already has a database; to replace it with the newest dump: ./mb bootstrap --recreate"
+  fi
+
+  cmd_fetch all
+  cmd_import_db "${import_args[@]}"
+  cmd_load_search
+  cmd_sir_setup
+  cmd_up
+  wait_for_web
+  cmd_smoke
+  info "bootstrap complete. Downloaded archives can be removed with: ./mb prune-dumps"
+}
+
+# --- operation -----------------------------------------------------------------
+
+cmd_up() {
+  compose up -d "$@"
+  if [[ $# -eq 0 ]]; then
+    info "started; the web service at $(web_url) answers after about a minute (./mb status)"
+  fi
+}
+
+cmd_reindex() {
+  require_running db search indexer
+  local args=() entity
+  for entity in "$@"; do args+=(--entity-type "$entity"); done
+  info "rebuilding search indexes from the database: ${*:-all entity types}"
+  podman exec "$(ctr indexer)" python -m sir reindex "${args[@]}"
+}
+
+cmd_token() {
+  local token
+  if [[ -t 0 ]]; then
+    read -r -s -p 'MetaBrainz access token (40 characters, not echoed): ' token
+    echo >&2
+  else
+    read -r token || true
+  fi
+  [[ $token =~ ^[A-Za-z0-9]{40}$ ]] ||
+    die "a MetaBrainz access token is 40 letters and digits; nothing was saved"
+  mkdir -p "$(dirname "$TOKEN_FILE")"
+  chmod 700 "$(dirname "$TOKEN_FILE")"
+  (umask 077 && printf '%s\n' "$token" > "$TOKEN_FILE")
+  info "token saved to ${TOKEN_FILE#"$ROOT"/}"
+  info "next: ./mb up (enables hourly replication), then ./mb replicate (catch up now)"
+}
+
+cmd_replicate() {
+  replication_enabled || die "no replication token yet; see docs/operations.md#replication"
+  require_running db musicbrainz
+  podman exec "$(ctr musicbrainz)" test -s /run/secrets/metabrainz_access_token ||
+    die "the musicbrainz container predates the token; run: ./mb up"
+  info "applying replication packets (this can take a while after a long pause)"
+  # replication.sh appends to mirror.log inside the container.
+  podman exec "$(ctr musicbrainz)" bash -c '
+    lines=$(wc -l < mirror.log 2>/dev/null || echo 0)
+    replication.sh
+    tail -n +$((lines + 1)) mirror.log'
+}
+
+cmd_psql() {
+  require_running db
+  local tty=()
+  [[ -t 0 && -t 1 ]] && tty=(-t)
+  podman exec -i "${tty[@]}" "$(ctr db)" psql -X -U musicbrainz -d musicbrainz_db "$@"
+}
+
+cmd_status() {
+  local svc state line schema seq date age
+  echo "services"
+  for svc in db search valkey musicbrainz indexer; do
+    state=$(podman inspect --format '{{.State.Status}}' "$(ctr "$svc")" 2>/dev/null) ||
+      state="not created"
+    printf '  %-13s %s\n' "$svc" "$state"
+  done
+
+  echo "web service"
+  if curl -fsS -o /dev/null --max-time 10 "$(web_url)/ws/2/genre/all?limit=1&fmt=json" 2>/dev/null; then
+    printf '  %-13s %s\n' "$(web_url)" "answering"
+  else
+    printf '  %-13s %s\n' "$(web_url)" "NOT answering"
+  fi
+
+  echo "database"
+  if is_running db && db_exists; then
+    line=$(psql_mb -At -F '|' -c "
+      SELECT current_schema_sequence, current_replication_sequence,
+             to_char(last_replication_date AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'),
+             date_trunc('minute', now() - last_replication_date)
+        FROM replication_control")
+    IFS='|' read -r schema seq date age <<< "$line"
+    printf '  %-13s %s\n' "schema" "$schema"
+    printf '  %-13s %s\n' "data as of" "$date UTC (replication packet $seq, $age ago)"
+    printf '  %-13s %s\n' "size" "$(psql_mb -Atc "SELECT pg_size_pretty(pg_database_size('musicbrainz_db'))")"
+    if [[ $(psql_mb -Atc "SELECT 1 FROM pg_namespace WHERE nspname = 'sir'") == 1 ]]; then
+      printf '  %-13s %s\n' "index queue" "$(psql_mb -Atc "
+        SELECT count(*) FILTER (WHERE attempts = 0) || ' pending, ' ||
+               count(*) FILTER (WHERE attempts > 0) || ' failing'
+          FROM sir.pending_data")"
+    else
+      printf '  %-13s %s\n' "index queue" "sir schema not installed (./mb sir-setup)"
+    fi
+  else
+    echo "  not available"
+  fi
+
+  echo "replication"
+  if replication_enabled; then
+    printf '  %-13s %s\n' "token" "present"
+    if is_running musicbrainz &&
+      podman exec "$(ctr musicbrainz)" test -s /crons.conf 2>/dev/null; then
+      printf '  %-13s %s\n' "schedule" "$(grep -vE '^(#|[A-Z_]+=|$)' "$ROOT/conf/replication.cron")"
+    else
+      printf '  %-13s %s\n' "schedule" "not active in the running container (./mb up)"
+    fi
+  else
+    printf '  %-13s %s\n' "token" "none: data stays at the snapshot above (docs/operations.md#replication)"
+  fi
+
+  echo "search"
+  if is_running search; then
+    podman exec "$(ctr search)" bash -c '
+      for c in $(curl -fsS "http://localhost:8983/solr/admin/collections?action=LIST" | jq -r ".collections[]" | sort); do
+        n=$(curl -fsS "http://localhost:8983/solr/$c/select?q=*:*&rows=0" | jq .response.numFound)
+        printf "  %-13s %s documents\n" "$c" "$n"
+      done' 2>/dev/null || echo "  not answering"
+  else
+    echo "  not running"
+  fi
+}
+
+# Requests of the kind beets makes, against the published port.
+cmd_smoke() {
+  local base failed=0
+  base=$(web_url)
+
+  check() { # check <description> <path-and-query> <jq filter that must be true>
+    local desc=$1 url=$base$2 filter=$3 body
+    if body=$(curl -fsS --max-time 60 "$url" 2>/dev/null) &&
+      jq -e "$filter" >/dev/null 2>&1 <<< "$body"; then
+      printf '  ok    %s\n' "$desc"
+    else
+      printf '  FAIL  %s\n        %s\n' "$desc" "$url"
+      failed=1
+    fi
+  }
+
+  echo "smoke test against $base"
+  check "lookup: artist by MBID (database)" \
+    "/ws/2/artist/b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d?fmt=json" \
+    '.name == "The Beatles"'
+  check "lookup: release with recordings and artist credits (database)" \
+    "/ws/2/release/b84ee12a-09ef-421b-82de-0441a926375b?inc=recordings+artist-credits+release-groups+labels+media&fmt=json" \
+    '.media | length > 0'
+  check "search: release by artist and title (Solr)" \
+    "/ws/2/release?query=release:%22Abbey%20Road%22%20AND%20artist:%22The%20Beatles%22&limit=5&fmt=json" \
+    '.count > 0 and (.releases | length > 0)'
+  check "search: recording by artist and title (Solr)" \
+    "/ws/2/recording?query=recording:%22Come%20Together%22%20AND%20artist:%22The%20Beatles%22&limit=5&fmt=json" \
+    '.count > 0 and (.recordings | length > 0)'
+  check "browse: releases of a release group (database)" \
+    "/ws/2/release?release-group=9162580e-5df4-32de-80cc-f45a8d8a9b1d&limit=5&fmt=json" \
+    '."release-count" > 0'
+
+  ((failed == 0)) || die "smoke test failed"
+  echo "all checks passed"
+}
+
+cmd_service() {
+  local unit=$UNIT_DIR/$UNIT
+  case "${1:-}" in
+    install)
+      mkdir -p "$UNIT_DIR"
+      sed "s|@ROOT@|$ROOT|g" "$ROOT/systemd/$UNIT.in" > "$unit"
+      systemctl --user daemon-reload
+      systemctl --user enable "$UNIT"
+      info "installed $unit and enabled it: the stack starts when you log in"
+      info "start at boot without logging in: loginctl enable-linger $USER"
+      ;;
+    uninstall)
+      systemctl --user disable "$UNIT" 2>/dev/null || true
+      rm -f "$unit"
+      systemctl --user daemon-reload
+      info "removed $unit (the running stack was left alone)"
+      ;;
+    *) die "usage: ./mb service install|uninstall" ;;
+  esac
 }
 
 # --- commands ----------------------------------------------------------------
@@ -232,23 +479,38 @@ usage() {
   cat <<'EOF'
 Usage: ./mb <command> [args]
 
-Stack
-  up                  Create and start all services
+Everyday
+  status              Services, data freshness, replication, index sizes
+  up                  Create and start the stack (applies configuration changes)
+  stop                Stop the containers, keep them
   down                Stop and remove the containers (data volumes are kept)
-  ps                  List the containers of the stack
-  logs [svc...]       Show logs (pass -f to follow)
-  compose <args>      Run podman-compose with the stack's environment
-  build               Build (or pull) the images
+  logs [-f] [svc...]  Show logs of db, search, valkey, musicbrainz, indexer
+  smoke               Send the kinds of requests beets makes and check the answers
+  psql [args]         psql in the mirror database
 
-Data
-  fetch [db|search]   Download the newest database dump and the search
-                      indexes built from it (both when no argument is given)
+Replication (needs a MetaBrainz access token)
+  token               Save the token (prompted, or read from standard input)
+  replicate           Apply all outstanding replication packets now
+
+First setup and refresh
+  bootstrap [--recreate]
+                      Everything below in order, then up and smoke
+  build               Build or pull the images
+  fetch [db|search]   Download the newest search index archives and the
+                      database dump of the same day
   import-db [--recreate]
                       Create the database from the downloaded dump
   load-search         Restore the search indexes from the downloaded archives
   sir-setup           Install the indexer's schema and trigger in the database
+  prune-dumps         Delete the downloaded dumps and archives (about 80 GB)
 
-Run ./mb help for this text.
+Maintenance
+  reindex [entity...] Rebuild search indexes from the database (hours)
+  service install|uninstall
+                      systemd user unit that starts the stack at login
+  compose <args>      podman-compose with the stack's environment
+
+Documentation: README.md and docs/
 EOF
 }
 
@@ -257,17 +519,31 @@ main() {
   [[ $# -gt 0 ]] && shift
 
   case "$cmd" in
-    help | -h | --help) usage ;;
-    up) load_env; compose up -d "$@" ;;
-    down) load_env; compose down "$@" ;;
-    ps) load_env; compose ps "$@" ;;
-    logs) load_env; compose logs "$@" ;;
-    compose) load_env; compose "$@" ;;
-    build) load_env; compose build "$@" ;;
-    fetch) load_env; cmd_fetch "$@" ;;
-    import-db) load_env; cmd_import_db "$@" ;;
-    load-search) load_env; cmd_load_search "$@" ;;
-    sir-setup) load_env; cmd_sir_setup "$@" ;;
+    help | -h | --help) usage; return ;;
+  esac
+
+  load_env
+  case "$cmd" in
+    status) cmd_status "$@" ;;
+    up) cmd_up "$@" ;;
+    stop) compose stop "$@" ;;
+    down) compose down "$@" ;;
+    ps) compose ps "$@" ;;
+    logs) compose logs "$@" ;;
+    smoke) cmd_smoke "$@" ;;
+    psql) cmd_psql "$@" ;;
+    token) cmd_token "$@" ;;
+    replicate) cmd_replicate "$@" ;;
+    bootstrap) cmd_bootstrap "$@" ;;
+    build) compose build "$@" ;;
+    fetch) cmd_fetch "$@" ;;
+    import-db) cmd_import_db "$@" ;;
+    load-search) cmd_load_search "$@" ;;
+    sir-setup) cmd_sir_setup "$@" ;;
+    prune-dumps) cmd_prune_dumps "$@" ;;
+    reindex) cmd_reindex "$@" ;;
+    service) cmd_service "$@" ;;
+    compose) compose "$@" ;;
     *) die "unknown command '$cmd' (try: ./mb help)" ;;
   esac
 }

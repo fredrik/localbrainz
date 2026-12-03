@@ -1,0 +1,23 @@
+# systemd user unit for the localbrainz stack.
+# Installed by `./mb service install`, which replaces @ROOT@ with the path of
+# the repository and writes ~/.config/systemd/user/localbrainz.service.
+
+[Unit]
+Description=localbrainz: local MusicBrainz mirror (podman-compose)
+Documentation=file://@ROOT@/README.md
+# Rootless networking needs the host network to be up when containers start.
+Wants=podman-user-wait-network-online.service
+After=podman-user-wait-network-online.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@ROOT@/mb up
+ExecStop=@ROOT@/mb stop
+TimeoutStartSec=15min
+# PostgreSQL and Solr get up to two minutes each to shut down cleanly
+# (stop_grace_period in compose/localbrainz.yml).
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=default.target

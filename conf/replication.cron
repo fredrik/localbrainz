@@ -1,0 +1,9 @@
+# crontab of root inside the musicbrainz container (times are UTC).
+# Installed only when a replication token exists; see ./mb token.
+#
+# MetaBrainz publishes one replication packet per hour. Each run applies
+# every packet that has appeared since the previous one, then stops.
+# (Upstream's default is once a day at 03:00.)
+SHELL=/bin/bash
+BASH_ENV=/noninteractive.bash_env
+15 * * * * /usr/local/bin/replication.sh

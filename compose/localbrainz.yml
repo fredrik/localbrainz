@@ -20,7 +20,12 @@ services:
       - max_wal_size=${POSTGRES_MAX_WAL_SIZE}
       - -c
       - random_page_cost=${POSTGRES_RANDOM_PAGE_COST}
+    # Time for a clean shutdown (final checkpoint) before podman kills it.
+    # podman's default of 10 seconds is not always enough during replication.
+    stop_grace_period: 2m
 
   search:
     environment:
       SOLR_HEAP: ${SOLR_HEAP}
+    # Time for Solr to close its cores cleanly.
+    stop_grace_period: 2m
