@@ -246,6 +246,11 @@ cmd_import_db() {
 cmd_load_search() {
   compose up -d search
   wait_for_search
+  # The archives were written by a root container, and podman hands an empty
+  # named volume to whichever user mounts it next; either way Solr's user
+  # may be locked out of the directory. Give it back.
+  podman exec --user 0 "$(ctr search)" \
+    chown -R solr:root /var/cache/musicbrainz/solr-backups
   podman exec "$(ctr search)" bash -c \
     'compgen -G "/var/cache/musicbrainz/solr-backups/*.tar.zst" >/dev/null' ||
     die "no search index archives downloaded; run: ./mb fetch search"
@@ -424,7 +429,9 @@ cmd_status() {
   if is_running search; then
     podman exec "$(ctr search)" bash -c '
       for c in $(curl -fsS "http://localhost:8983/solr/admin/collections?action=LIST" | jq -r ".collections[]" | sort); do
-        n=$(curl -fsS "http://localhost:8983/solr/$c/select?q=*:*&rows=0" | jq .response.numFound)
+        # /advanced is the plain Lucene handler; /select is dismax and
+        # does not understand *:*.
+        n=$(curl -fsS "http://localhost:8983/solr/$c/advanced?q=*:*&rows=0&wt=json" | jq .response.numFound)
         printf "  %-13s %s documents\n" "$c" "$n"
       done' 2>/dev/null || echo "  not answering"
   else
