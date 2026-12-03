@@ -12,8 +12,33 @@ What differs, and how this repository deals with it:
 | Image short names resolve to Docker Hub | podman has no search registry configured and cannot prompt without a TTY | project-local `conf/registries.conf` via `CONTAINERS_REGISTRIES_CONF` |
 | Port 5000 published on all interfaces, and Docker bypasses UFW | rootless podman forwards ports from user space, so the host firewall (ufw is active) applies | published on `127.0.0.1` only |
 | `mem_swappiness: 1` on the search service | cgroup v2 has no per-container swappiness; podman-compose drops the key | nothing; noted here |
+| Interactive data-use question in the download scripts | fails without a terminal | `./mb fetch` downloads directly and prints the notice (decision 6) |
 | `logging: json-file` with `max-size`/`max-file` | podman accepts the options (`json-file` is its `k8s-file` driver) | unchanged |
 | Container names `musicbrainz-docker-db-1` | podman-compose uses underscores and puts the stack in a pod | names are `localbrainz_<service>_1`, pod `pod_localbrainz` |
+
+## Upstream behaviour that podman made visible
+
+Not podman's fault, but found here and handled in `compose/localbrainz.yml`
+or `./mb`:
+
+- **Solr never received stop requests.** The image's `CMD` is in shell form,
+  so `/bin/sh` is PID 1 and does not forward SIGTERM. Docker kills the
+  container after 10 seconds; with a sensible grace period every stop took the
+  whole period. Fixed with an exec-form `command`, which lets Solr's scripts
+  run it under `tini`. The web server's `start.sh` has the same flaw; it gets
+  `init: true`. (Decision 11.)
+- **Empty named volumes change owner.** Podman hands an empty named volume to
+  the user of whichever container mounts it next. The archive volume was
+  created for Solr's user, then re-owned by the root container that downloads
+  into it, and Solr could no longer read its own directory. `./mb load-search`
+  gives it back before restoring.
+- **Static resources are rebuilt at every start** of the web server (a stale
+  file-name test in upstream's `start.sh`). Five seconds; left alone.
+  (Decision 12.)
+- **`/select` is not a general query endpoint.** MetaBrainz's Solr
+  configuration makes it a dismax handler: `q=*:*` returns nothing and
+  `q=mbid:...` matches the wrong documents. Use `/advanced` for Lucene syntax
+  when poking at Solr directly.
 
 ## Things to know when using podman-compose directly
 
