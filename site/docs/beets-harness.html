@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>beets test harness · localbrainz</title>
+<meta name="description" content="Runs beets in a throwaway podman container against a MusicBrainz server of your choice (the local mirror on 127.0.0.1:5000, or musicbrainz.org) and measures how well it tags real music: how many album">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html" aria-current="page">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html" aria-current="page">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / beets test harness</div>
+      <h1>beets test harness</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/beets/README.md">beets/README.md</a></div>
+    </div>
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#quick-start">Quick start</a></li><li><a class="h2" href="#commands">Commands</a></li><li><a class="h2" href="#datasets">Datasets</a></li><li><a class="h3" href="#sample-full-copies">sample: full copies</a></li><li><a class="h3" href="#stubs-metadata-only">stubs: metadata only</a></li><li><a class="h3" href="#incoming-new-music-used-where-it-is">incoming: new music, used where it is</a></li><li><a class="h3" href="#manifest-format">Manifest format</a></li><li><a class="h2" href="#run-directories-and-reports">Run directories and reports</a></li><li><a class="h3" href="#the-report-for-incoming">The report for incoming</a></li><li><a class="h2" href="#how-beets-2141-talks-to-musicbrainz">How beets 2.14.1 talks to MusicBrainz</a></li><li><a class="h3" href="#plugin">Plugin</a></li><li><a class="h3" href="#options">Options</a></li><li><a class="h3" href="#rate-limiting">Rate limiting</a></li><li><a class="h3" href="#timeouts-retries-errors">Timeouts, retries, errors</a></li><li><a class="h3" href="#requests">Requests</a></li><li><a class="h3" href="#four-things-to-know-before-reading-results">Four things to know before reading results</a></li><li><a class="h2" href="#pointing-your-own-beets-at-the-mirror">Pointing your own beets at the mirror</a></li><li><a class="h2" href="#the-localbrainz-plugin">The localbrainz plugin</a></li><li><a class="h2" href="#design-decisions">Design decisions</a></li><li><a class="h2" href="#running-at-scale">Running at scale</a></li><li><a class="h2" href="#limitations">Limitations</a></li><li><a class="h2" href="#what-was-verified">What was verified</a></li></ul></details>
+    <article class="prose">
+<p>Runs <a class="ext" href="https://beets.io/">beets</a> in a throwaway podman container against a MusicBrainz server of your choice (the local mirror on <code class="nb">127.0.0.1:5000</code>, or musicbrainz.org) and measures how well it tags real music: how many albums it imports, how many it skips, whether it picks the right release, and how long it takes. "Right" is judged against the MusicBrainz IDs an already tagged library carries, or, for new music that beets has never seen, against the edition named in an <code class="nb">origin.yaml</code> file next to the music.</p>
+<p>Nothing is installed on the host. beets, its Python dependencies and the harness' own Python code all run inside the image <code class="nb">localhost/localbrainz-beets</code>. The music is only ever mounted read-only.</p>
+<p><code class="nb">plugins/localbrainz.py</code> is a small beets plugin for everyday use with a private mirror: it removes the one speed limit beets has no setting for. See <a href="#the-localbrainz-plugin">The localbrainz plugin</a>.</p>
+<ul>
+<li><a href="#quick-start">Quick start</a></li>
+<li><a href="#commands">Commands</a></li>
+<li><a href="#datasets">Datasets</a></li>
+<li><a href="#run-directories-and-reports">Run directories and reports</a></li>
+<li><a href="#how-beets-2141-talks-to-musicbrainz">How beets 2.14.1 talks to MusicBrainz</a></li>
+<li><a href="#pointing-your-own-beets-at-the-mirror">Pointing your own beets at the mirror</a></li>
+<li><a href="#the-localbrainz-plugin">The localbrainz plugin</a></li>
+<li><a href="#design-decisions">Design decisions</a></li>
+<li><a href="#running-at-scale">Running at scale</a></li>
+<li><a href="#limitations">Limitations</a></li>
+<li><a href="#what-was-verified">What was verified</a></li>
+</ul>
+<h2 id="quick-start">Quick start<a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
+<div class="pre-wrap"><span class="lang">sh</span><pre tabindex="0"><code>beets/harness build                 <span class="c"># image with beets 2.14.1 (seconds once the base image is pulled)</span>
+beets/harness prepare-stubs         <span class="c"># metadata-only stubs of the whole library (about 1 min)</span>
+beets/harness prepare-sample        <span class="c"># 24 albums copied in full (about 1 min, 5.9 GiB)</span>
+
+<span class="c"># Is the server answering the requests beets will send?</span>
+beets/harness check-server --server 127.0.0.1:5000
+
+<span class="c"># The whole library, tags stripped of MusicBrainz IDs, so beets has to search.</span>
+beets/harness import --dataset stubs --variant noids --server 127.0.0.1:5000 --jobs 8 --run-name mirror-noids
+beets/harness report mirror-noids
+
+<span class="c"># Parity with the public server on a small subset (one request per second).</span>
+beets/harness import --dataset stubs --variant noids --limit 25 --server 127.0.0.1:5000 --run-name mirror-noids-25
+beets/harness import --dataset stubs --variant noids --limit 25 --server musicbrainz.org --https --run-name public-noids-25
+beets/harness compare mirror-noids-25 public-noids-25
+
+<span class="c"># New music that beets has never seen, used where it is (read-only).</span>
+echo &#39;BEETS_HARNESS_INCOMING=~/music/incoming&#39; &gt;&gt; beets/local.env   <span class="c"># once; or pass --source DIR</span>
+beets/harness prepare-incoming
+beets/harness import --dataset incoming --server 127.0.0.1:5000 --full-speed --run-name incoming
+beets/harness report incoming</code></pre></div>
+<h2 id="commands">Commands<a class="anchor" href="#commands" aria-label="Link to this section">#</a></h2>
+<p><code>beets/harness &lt;command&gt; --help</code> prints the options of every command. All commands are non-interactive.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Command</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">build [podman build args]</code></td>
+<td>Builds <code class="nb">localhost/localbrainz-beets</code> from <code class="nb">Containerfile</code>. Any other command builds the image first if it is missing.</td>
+</tr>
+<tr>
+<td><code>prepare-sample [--albums N] [--seed S] [--max-gb G]</code></td>
+<td>Copies N albums (default 24, at most 12 GB) in full to <code class="nb">var/beets/sample/</code>.</td>
+</tr>
+<tr>
+<td><code>prepare-stubs [--limit N] [--seed S] [--workers W] [--verify-originals N] [--force]</code></td>
+<td>Writes metadata-only FLAC stubs for the whole library, or for N albums, to <code class="nb">var/beets/stubs/</code>.</td>
+</tr>
+<tr>
+<td><code>prepare-incoming [--source DIR] [--settle-minutes N]</code></td>
+<td>Takes stock of a directory of new releases and writes a manifest to <code class="nb">var/beets/incoming/</code>. Copies nothing.</td>
+</tr>
+<tr>
+<td><code>import --dataset sample|stubs --variant ids|noids --server HOST[:PORT] [options]</code></td>
+<td>Runs <code class="nb">beet -vv import -q</code> against the server and records everything in <code class="nb">var/beets/runs/&lt;run&gt;/</code>.</td>
+</tr>
+<tr>
+<td><code>import --dataset incoming [--source DIR] --server HOST[:PORT] [options]</code></td>
+<td>The same for the complete releases of the incoming directory, read where they are.</td>
+</tr>
+<tr>
+<td><code>check-server --server HOST[:PORT] [--https] [--dataset D] [--count N]</code></td>
+<td>Sends the lookup and the search beets would send for N albums (default 3) and shows status, time and size. Starts no import.</td>
+</tr>
+<tr>
+<td><code class="nb">report &lt;run&gt; [--brief]</code></td>
+<td>Compares a run with the ground truth; writes <code class="nb">report.json</code> and <code class="nb">report.md</code>, prints the Markdown.</td>
+</tr>
+<tr>
+<td><code>compare &lt;runA&gt; &lt;runB&gt; [--all]</code></td>
+<td>Per-album comparison of two runs over the same dataset, with timing ratios; writes <code class="nb">compare-&lt;runB&gt;.md</code> and <code class="nb">.json</code> into run A's directory.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Options of <code class="nb">import</code>:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">--server HOST[:PORT]</code></td>
+<td>Goes into <code class="nb">musicbrainz.host</code>. For the public server it has to be exactly <code class="nb">musicbrainz.org</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">--https</code></td>
+<td><code class="nb">musicbrainz.https: yes</code>. Always on for musicbrainz.org.</td>
+</tr>
+<tr>
+<td><code class="nb">--ratelimit N</code></td>
+<td><code class="nb">musicbrainz.ratelimit</code> (integer requests per second). Default 100; forced to 1 for musicbrainz.org. beets never exceeds 4 requests per second per process, <a href="#rate-limiting">whatever N is</a>, unless <code class="nb">--full-speed</code> is given.</td>
+</tr>
+<tr>
+<td><code class="nb">--full-speed</code></td>
+<td>Loads <a href="#the-localbrainz-plugin">the localbrainz plugin</a>, which removes beets' fixed 0.25 s between requests to a private mirror. Refused for musicbrainz.org. <code class="nb">run.json</code> records that it was used and whether it took effect.</td>
+</tr>
+<tr>
+<td><code class="nb">--limit N</code>, <code class="nb">--seed S</code></td>
+<td>Only a deterministic pseudo-random subset of N albums. The same seed selects the same albums in every run of a dataset, and the first N are always contained in the first N+1.</td>
+</tr>
+<tr>
+<td><code class="nb">--only GLOB</code></td>
+<td>Only albums whose path in the dataset (<code class="nb">Artist/Album</code>, or the release directory for incoming) equals or matches the pattern (repeatable), e.g. <code class="nb">--only 'Burial/*'</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">--mode tagonly|full</code></td>
+<td><code class="nb">tagonly</code> (default for stubs and incoming): <code class="nb">copy: no</code>, <code class="nb">write: no</code>, nothing is touched. <code class="nb">full</code> (default for sample): beets copies into <code class="nb">&lt;run&gt;/library</code> and writes tags there, the real workflow. The copies are reflinks where the file system can make them (<code class="nb">import.reflink: auto</code>).</td>
+</tr>
+<tr>
+<td><code class="nb">--max-copy-gb G</code></td>
+<td><code class="nb">full</code> mode refuses to copy more than G GB (default 20); narrow the selection with <code class="nb">--limit</code> or <code class="nb">--only</code>, or raise it.</td>
+</tr>
+<tr>
+<td><code class="nb">--source DIR</code></td>
+<td>incoming: the directory the manifest was prepared from, if it is not <code class="nb">BEETS_HARNESS_INCOMING</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">--jobs N</code></td>
+<td>Splits the albums over N concurrent beets processes, each with its own library. Not allowed for musicbrainz.org.</td>
+</tr>
+<tr>
+<td><code class="nb">--run-name NAME</code></td>
+<td>Directory below <code class="nb">var/beets/runs/</code>. Default <code>&lt;timestamp&gt;-&lt;dataset&gt;-&lt;variant&gt;-&lt;server&gt;</code>. An existing run is only replaced with <code class="nb">--force</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">--set KEY=VALUE</code></td>
+<td>Any other beets setting, dotted key and YAML value, e.g. <code>--set musicbrainz.search_limit=10</code> or <code>--set 'match.preferred.countries=[SE, XE]'</code> (repeatable).</td>
+</tr>
+<tr>
+<td><code class="nb">--keep-library</code></td>
+<td><code class="nb">full</code> mode: keep the copied music after the run. By default only its size is recorded.</td>
+</tr>
+<tr>
+<td><code class="nb">--no-preflight</code></td>
+<td>Start beets even if the server fails a test lookup and search.</td>
+</tr>
+<tr>
+<td><code class="nb">--public-ok</code></td>
+<td>Allow more than 50 albums against musicbrainz.org.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Exit status:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">import</code></td>
+<td>0 clean run. 3 beets ran but the result cannot be trusted: failed HTTP requests, albums beets never decided on, a crash, requests to an unexpected host. 4 the server failed the preflight check and beets was not started. 1 or 2 usage error.</td>
+</tr>
+<tr>
+<td><code class="nb">report</code></td>
+<td>0, or 3 if the run has the problems listed above.</td>
+</tr>
+<tr>
+<td><code class="nb">check-server</code></td>
+<td>0 all requests answered properly, 4 otherwise.</td>
+</tr>
+<tr>
+<td><code class="nb">prepare-*</code></td>
+<td>0, or 1 if any file failed verification.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Environment variables: <code class="nb">BEETS_HARNESS_MUSIC</code> (library, default <code class="nb">/mnt/music</code>), <code class="nb">BEETS_HARNESS_INCOMING</code> (directory of new releases, no default), <code class="nb">BEETS_HARNESS_VAR</code> (data directory, default <code class="nb">&lt;repository&gt;/var/beets</code>), <code class="nb">BEETS_HARNESS_IMAGE</code> (image name). The same <code class="nb">KEY=VALUE</code> lines can go into the untracked file <code class="nb">beets/local.env</code>, which the harness reads on every start; a variable set in the environment wins over the file.</p>
+<h2 id="datasets">Datasets<a class="anchor" href="#datasets" aria-label="Link to this section">#</a></h2>
+<p>There are three datasets. Two are made from a library that beets has tagged before (<code class="nb">sample</code>, <code class="nb">stubs</code>), and they exist in two tag variants:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th>Variant</th>
+<th>Tags</th>
+<th>What beets does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">ids</code></td>
+<td>Exactly as in the library.</td>
+<td>Looks the release up by the MBID in the tags; searches only if that fails or is not convincing.</td>
+</tr>
+<tr>
+<td><code class="nb">noids</code></td>
+<td>Every <code class="nb">MUSICBRAINZ_*</code> Vorbis comment and <code class="nb">ACOUSTID_ID</code> / <code class="nb">ACOUSTID_FINGERPRINT</code> removed, everything else untouched.</td>
+<td>Has to search by artist and album and choose among the candidates.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Note that <code class="nb">noids</code> removes identifiers, not knowledge: label, catalogue number, country and media tags written by an earlier beets run remain, and beets uses them when it scores candidates. It is the right test for re-tagging this library, and an optimistic one for music beets has never seen. That is what the third dataset, <a href="#incoming-new-music-used-where-it-is"><code class="nb">incoming</code></a>, is for: new releases, read where they are, with the tags they came with.</p>
+<h3 id="sample-full-copies">sample: full copies<a class="anchor" href="#sample-full-copies" aria-label="Link to this section">#</a></h3>
+<p><code class="nb">prepare-sample</code> walks the library in a seeded pseudo-random order and takes the first N albums in which every audio file is FLAC and carries the same <code class="nb">MUSICBRAINZ_ALBUMID</code>, one album per artist while unused artists remain, and skips albums that would push the total over the size cap.</p>
+<div class="pre-wrap"><pre tabindex="0"><code>var/beets/sample/orig/Artist/YYYY - Album/...    full copy (FLAC, cover, origin.yaml); the `ids` variant
+var/beets/sample/noids/Artist/YYYY - Album/...   same files, identifiers removed with mutagen
+var/beets/sample/manifest.jsonl                  ground truth
+var/beets/sample/summary.json                    selection parameters and statistics</code></pre></div>
+<p><code class="nb">noids</code> files are reflinks of <code class="nb">orig</code> files whose tag block mutagen rewrote in place, so on btrfs the second tree costs megabytes, not gigabytes. <code class="nb">orig</code> is never modified: a file is only copied when its size or mtime differs from the library's.</p>
+<h3 id="stubs-metadata-only">stubs: metadata only<a class="anchor" href="#stubs-metadata-only" aria-label="Link to this section">#</a></h3>
+<p>A stub is <code class="nb">fLaC</code> + the original STREAMINFO block + the original VORBIS_COMMENT block, flagged as the last metadata block. There are no PICTURE, SEEKTABLE, PADDING, APPLICATION or CUESHEET blocks and no audio frames. mutagen, and therefore beets, reads the right length (from the STREAMINFO sample count), sample rate, bit depth, channels and tags from it; only the bitrate is 0. Nothing that decodes audio (chroma, replaygain) can work on a stub.</p>
+<div class="pre-wrap"><pre tabindex="0"><code>var/beets/stubs/ids/Artist/YYYY - Album/NN Title.flac     comment block byte-identical to the original&#39;s
+var/beets/stubs/noids/Artist/YYYY - Album/NN Title.flac   identifier comments dropped, the rest byte-identical
+var/beets/stubs/manifest.jsonl
+var/beets/stubs/summary.json                              statistics, skipped albums, failures</code></pre></div>
+<p>Only the first 32 KiB of each source file is read (one read for 99% of the files; blocks that are not needed are seeked over), by at most 16 concurrent readers (default 12 worker processes). The whole library, 25 456 tracks, takes about a minute and 210 MB of disk.</p>
+<p>Every stub is verified when it is written: mediafile must read it, length, sample rate, bit depth and channels must equal the source's STREAMINFO, the <code class="nb">noids</code> stub must differ from the <code class="nb">ids</code> stub by the identifier comments only and mediafile must see no identifier in it. In addition 50 random stubs per run (<code class="nb">--verify-originals</code>) are compared with what mutagen reads from the original file over NFS. A file that fails is reported as <code>FAIL &lt;path&gt;: &lt;reason&gt;</code>, drops its album from the manifest, and makes the command exit 1.</p>
+<p>Albums without any FLAC file are skipped and listed in <code class="nb">summary.json</code> (7 albums in mp3/m4a at the time of writing).</p>
+<p>Both <code class="nb">prepare-</code> commands are idempotent: a second run takes a second or two, reads only directory listings and a few file headers from the library, and leaves every file as it is. They make the dataset match the selection exactly, so album directories that are no longer selected (smaller <code class="nb">--limit</code>, albums deleted from the library) are removed from <code class="nb">var/beets/</code>.</p>
+<h3 id="incoming-new-music-used-where-it-is">incoming: new music, used where it is<a class="anchor" href="#incoming-new-music-used-where-it-is" aria-label="Link to this section">#</a></h3>
+<p>The library above was tagged by beets before, which makes it a friendly test. The <code class="nb">incoming</code> dataset is a directory of new releases that beets has never seen, one release per subdirectory:</p>
+<div class="pre-wrap"><pre tabindex="0"><code>~/music/incoming/Some Artist - Some Album (2024) [FLAC]/01 - First Track.flac
+~/music/incoming/Some Artist - Some Album (2024) [FLAC]/origin.yaml
+~/music/incoming/Another Artist - Double Album/Disc 1/01 - Opening.flac
+~/music/incoming/Another Artist - Double Album/Disc 2/01 - Reprise.flac</code></pre></div>
+<p>Nothing is copied or stubbed. The directory is mounted read-only into the container and beets reads the real files in place, so <code class="nb">prepare-incoming</code> and <code class="nb">import --dataset incoming</code> are safe to run while the directory is still being filled, and cannot change it. There is no built-in location: name the directory with <code class="nb">--source DIR</code>, or set <code class="nb">BEETS_HARNESS_INCOMING</code> in the environment or in <code class="nb">beets/local.env</code>. The dataset has one variant, <code class="nb">asis</code> (the tags as they are), which <code class="nb">import</code> assumes when <code class="nb">--variant</code> is left out.</p>
+<p>A release directory may contain an optional <code class="nb">origin.yaml</code> sidecar file listing the edition (label, catalogue number, year, media) and the expected files with their sizes. The harness uses it for two things.</p>
+<p><strong>Completeness.</strong> Only complete releases are imported. <code class="nb">prepare-incoming</code> decides:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Verdict</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">origin.yaml</code> lists the files</td>
+<td>Complete when every listed audio file is there with exactly the listed size. A file that is shorter is still arriving, or was cut off.</td>
+</tr>
+<tr>
+<td><code class="nb">origin.yaml</code> is missing, or cannot be trusted (it does not parse, or lists fewer files than it announces)</td>
+<td>Complete when no file in the directory was modified in the last 10 minutes (<code class="nb">--settle-minutes</code>).</td>
+</tr>
+<tr>
+<td>No audio file at all</td>
+<td>"Without audio yet": not imported.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Listed files that are not audio (cover images, logs, cue sheets) do not decide anything, although the manifest notes when they are missing or differ: beets does not read them, and their listed sizes are not reliable (for 32 of 426 complete releases a cover image was larger on disk than in the list). <code class="nb">import</code> checks again, right before it starts beets, that every file of a release still has the size and modification time the manifest recorded, and leaves out releases that changed in between.</p>
+<p><strong>Reference.</strong> New music has no MusicBrainz IDs to check beets' choice against. The edition in <code class="nb">origin.yaml</code> is the yardstick instead: see <a href="#the-report-for-incoming">the report</a>.</p>
+<p>The unit handed to <code class="nb">beet import</code> is the release directory, so beets does its own multi-disc handling inside it, exactly as it would for you. It usually makes one album out of a directory (also out of <code class="nb">Disc 1</code>, <code class="nb">Disc 2</code>, ...), but it may find several; the harness records every one of them under the release directory it came from.</p>
+<p><code class="nb">manifest.jsonl</code> has one entry per release directory, complete or not: <code class="nb">state</code> (<code class="nb">complete</code>, <code class="nb">incomplete</code>, <code class="nb">no_audio</code>), <code class="nb">completeness</code> (<code class="nb">origin</code> or <code class="nb">mtime</code>), <code class="nb">problems</code> and <code class="nb">notes</code> in words, the <code class="nb">origin</code> fields, and for complete releases the same tag summary as the other datasets plus <code class="nb">formats</code>, <code class="nb">audio_dirs</code>, <code class="nb">audio_bytes</code> and <code class="nb">tags_have_mbids</code>.</p>
+<h3 id="manifest-format">Manifest format<a class="anchor" href="#manifest-format" aria-label="Link to this section">#</a></h3>
+<p>One JSON object per album directory, in <code class="nb">manifest.jsonl</code>. Values are read with beets' own tag reader (mediafile) from the <code class="nb">ids</code> variant.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">path</code></td>
+<td><code class="nb">Artist/YYYY - Album</code>, relative to the variant directory.</td>
+</tr>
+<tr>
+<td><code class="nb">albumartist</code>, <code class="nb">album</code>, <code class="nb">year</code>, <code class="nb">date</code>, <code class="nb">original_year</code></td>
+<td>Most common value over the tracks.</td>
+</tr>
+<tr>
+<td><code class="nb">track_count</code>, <code class="nb">disc_count</code>, <code class="nb">length</code></td>
+<td>Number of tracks, discs, total seconds.</td>
+</tr>
+<tr>
+<td><code class="nb">has_ground_truth</code></td>
+<td><code class="nb">true</code> if every track has the same valid release MBID. This is also the condition under which beets looks the release up by ID.</td>
+</tr>
+<tr>
+<td><code class="nb">flags</code></td>
+<td>Why not, or what else is odd: <code class="nb">mb_albumid_missing</code>, <code>mb_albumid_missing_on_some_tracks</code>, <code class="nb">mb_albumid_disagree</code>, <code class="nb">mb_albumid_invalid</code> (the tag holds something that is not an MBID, e.g. a Discogs ID from an earlier non-MusicBrainz match), <code class="nb">mb_releasegroupid_missing</code>, <code class="nb">mb_releasegroupid_disagree</code>, <code class="nb">mb_trackid_missing</code>, <code>mb_trackid_missing_on_some_tracks</code>, <code class="nb">non_flac_tracks_omitted</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">mb_albumid</code>, <code class="nb">mb_releasegroupid</code>, <code class="nb">mb_albumartistid</code></td>
+<td>Release, release group and album artist MBID. The first two are <code class="nb">null</code> unless all tracks that have one agree; <code class="nb">mb_albumid_values</code> then lists the competing release MBIDs.</td>
+</tr>
+<tr>
+<td><code class="nb">mb_trackids</code>, <code class="nb">mb_releasetrackids</code></td>
+<td>Recording and track MBIDs, one per track in file name order.</td>
+</tr>
+<tr>
+<td><code class="nb">label</code>, <code class="nb">catalognum</code>, <code class="nb">country</code>, <code class="nb">media</code>, <code class="nb">albumtype</code>, <code class="nb">albumstatus</code>, <code class="nb">albumdisambig</code></td>
+<td>Release details from the tags, to tell editions apart when eyeballing a mismatch.</td>
+</tr>
+<tr>
+<td><code class="nb">tracks</code></td>
+<td>Per file: <code class="nb">file</code>, <code class="nb">disc</code>, <code class="nb">track</code>, <code class="nb">title</code>, <code class="nb">artist</code>, <code class="nb">length</code>, <code class="nb">mb_trackid</code>, <code class="nb">mb_releasetrackid</code>, and size and mtime of the source file.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Albums without ground truth stay in the stubs dataset. They cannot be scored, but they show how often beets finds something for music it has never matched.</p>
+<h2 id="run-directories-and-reports">Run directories and reports<a class="anchor" href="#run-directories-and-reports" aria-label="Link to this section">#</a></h2>
+<div class="pre-wrap"><pre tabindex="0"><code>var/beets/runs/&lt;run&gt;/
+  run.json             what was asked, versions, server, timing, exit codes, verdict
+  manifest.jsonl       ground truth of the attempted albums, as it was when the run started
+  config.yaml          the generated beets configuration (container paths)
+  beet-verbose.log     stdout and stderr of `beet -vv import -q`
+  import.log           beets&#39; own import log (`-l`): skip and duplicate lines
+  tasks.jsonl          decisions, candidates and imports, recorded by the lbtrace plugin
+  http.jsonl           every HTTP request beets made, recorded by the lbtrace plugin
+  albums.jsonl         dump of the beets library after the import, with all items
+  beet-ls-albums.tsv   the same from `beet ls -a`: id, item count, year, MBIDs, artist, album, path
+  library.db           the beets library
+  report.json, report.md, compare-&lt;other&gt;.md   written by `report` and `compare`</code></pre></div>
+<p>With <code class="nb">--jobs N</code> the per-process files are in <code class="nb">shard-01/</code> ... <code class="nb">shard-NN/</code>; <code class="nb">run.json</code>, <code class="nb">manifest.jsonl</code> and the merged <code class="nb">albums.jsonl</code> stay at the top. Paths inside these files are container paths: <code class="nb">/data</code> is <code class="nb">var/beets</code>.</p>
+<p><code class="nb">report</code> puts every attempted album into exactly one of these states:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>State</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>imported</td>
+<td>beets applied a match and the album is in the library.</td>
+</tr>
+<tr>
+<td>skipped</td>
+<td>Quiet mode found no strong recommendation (or no candidate at all) and skipped the album.</td>
+</tr>
+<tr>
+<td>partly imported</td>
+<td>Only for incoming: beets made several albums out of one release directory and imported some of them.</td>
+</tr>
+<tr>
+<td>errored</td>
+<td>A request for this album failed (exception, or a status of 400 or above other than 404), beets logged an error during its lookup, or beets never reached a decision. This wins over the other two states: beets itself treats a failed request as "no candidates" and carries on, and such a result says nothing about tagging quality.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Imported albums with ground truth are then classed as same release, same release group but another release, or different release group, and the recording MBID of every imported track is compared with the library's. The report lists every mismatch, skip and error with the library's release, the release beets chose, its distance and penalties, and the candidates; it also has the wall time, albums per minute, and a table of the request shapes with status counts and latencies.</p>
+<p>A <code class="nb">report</code> or <code class="nb">import</code> that ends with a Problems section or exit status 3 is telling you not to read the outcome table as a tagging result.</p>
+<h3 id="the-report-for-incoming">The report for incoming<a class="anchor" href="#the-report-for-incoming" aria-label="Link to this section">#</a></h3>
+<p>A release directory of the incoming dataset has no MusicBrainz IDs to compare with, so its report is built around <code class="nb">origin.yaml</code> instead:</p>
+<ul>
+<li><strong>Outcome</strong> per release directory: imported, skipped, errored, and "partly imported" when beets found several albums in one directory and skipped some of them. A table by year (the original year in <code class="nb">origin.yaml</code>) shows whether recent releases fare worse; a release newer than the server's data cannot be found.</li>
+<li><strong>Agreement with origin.yaml</strong> for the imported albums: does the release beets chose have the label, catalogue number, edition year, original year and media that <code class="nb">origin.yaml</code> names? Each comparison is "agree", "differ" or "not comparable" (one side has no value), and the totals are given as "agree where comparable".</li>
+<li><strong>Imported</strong>: one row per album with the directory, the edition according to <code class="nb">origin.yaml</code>, the release beets chose, its distance, the four yes/NO/- answers and the MBID.</li>
+<li><strong>Skipped</strong>: one row per album with the year, the best candidate's distance and largest penalties, and how that candidate compares with <code class="nb">origin.yaml</code>; then every skipped album in detail with all candidates. This is what an interactive import would have put in front of you.</li>
+</ul>
+<p>The comparison is forgiving about spelling and strict about substance (<code class="nb">lib/origin.py</code>):</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Attribute</th>
+<th>Agrees when</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>label</td>
+<td>One of the release's labels equals one of the labels <code class="nb">origin.yaml</code> names (it may name several, separated by <code class="nb">/</code>), ignoring case, punctuation and words like "Records", or one contains the other. "Self-released" and <code class="nb">[no label]</code> are no value.</td>
+</tr>
+<tr>
+<td>catalogue number</td>
+<td>One of the release's catalogue numbers equals one that <code class="nb">origin.yaml</code> names, ignoring case, spaces and punctuation. A bare number that equals the release's barcode counts as well.</td>
+</tr>
+<tr>
+<td>edition year</td>
+<td>The release's year equals the edition year.</td>
+</tr>
+<tr>
+<td>original year</td>
+<td>The first release year of the release group equals the original year.</td>
+</tr>
+<tr>
+<td>media</td>
+<td><code class="nb">WEB</code> matches "Digital Media"; <code class="nb">CD</code> matches every format containing "CD" (so also "Enhanced CD" or "Hybrid SACD"); <code class="nb">Vinyl</code>, <code class="nb">SACD</code>, <code class="nb">Cassette</code>, <code class="nb">DVD</code>, <code class="nb">Blu-Ray</code> and <code class="nb">DAT</code> likewise.</td>
+</tr>
+</tbody>
+</table></div>
+<p>beets itself only keeps the first label and catalogue number of a release; the observer plugin records all of them for this comparison.</p>
+<h2 id="how-beets-2141-talks-to-musicbrainz">How beets 2.14.1 talks to MusicBrainz<a class="anchor" href="#how-beets-2141-talks-to-musicbrainz" aria-label="Link to this section">#</a></h2>
+<p>The image pins <strong>beets 2.14.1</strong>, the latest stable release on PyPI on 2026-12-03 (released 2026-09-17), on <code>docker.io/library/python:3.13-slim</code>. Its dependencies are pinned in <code class="nb">constraints.txt</code> (mediafile 0.17.0, mutagen 1.48.1, requests 2.34.2, requests-ratelimiter 0.10.0, pyrate-limiter 4.6.0, urllib3 2.8.0, ...).</p>
+<p>Everything in this section was read in the installed sources (file and line given) and, unless marked otherwise, confirmed by running it.</p>
+<h3 id="plugin">Plugin<a class="anchor" href="#plugin" aria-label="Link to this section">#</a></h3>
+<p>MusicBrainz is a plugin, <code class="nb">musicbrainz</code>, and python-musicbrainzngs is gone: beets has its own client built on <code class="nb">requests</code>.</p>
+<ul>
+<li>The default configuration is <code class="nb">plugins: [musicbrainz]</code> (<code class="nb">beets/config_default.yaml:11</code>), so with no <code class="nb">plugins:</code> line of your own the plugin is loaded, including when the configuration has a <code class="nb">musicbrainz:</code> section and nothing else.</li>
+<li>A <code class="nb">plugins:</code> line of your own replaces the default list. If <code class="nb">musicbrainz</code> is not in it, beets has no metadata source at all (<code class="nb">beets/plugins.py:485</code>). <code class="nb">beet version</code> lists the loaded plugins.</li>
+<li><code class="nb">musicbrainz: {enabled: yes}</code> still adds the plugin, with a deprecation warning announcing its removal in 3.0.0 (<code class="nb">beets/plugins.py:489-500</code>).</li>
+</ul>
+<h3 id="options">Options<a class="anchor" href="#options" aria-label="Link to this section">#</a></h3>
+<p><code class="nb">musicbrainz:</code> section, defaults in brackets:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">host</code> [<code class="nb">musicbrainz.org</code>]</td>
+<td><code class="nb">host</code> or <code class="nb">host:port</code>, without scheme or path. beets appends <code class="nb">/ws/2</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">https</code> [<code class="nb">no</code>]</td>
+<td>Scheme for a custom host.</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit</code> [<code class="nb">1</code>]</td>
+<td>Requests per <code class="nb">ratelimit_interval</code>. Read as an integer: <code class="nb">2.5</code> becomes 2, a quoted <code class="nb">"8"</code> is a configuration error.</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit_interval</code> [<code class="nb">1</code>]</td>
+<td>Seconds, may be fractional.</td>
+</tr>
+<tr>
+<td><code class="nb">search_limit</code> [<code class="nb">5</code>]</td>
+<td>Results taken from a search. Each one costs a release lookup.</td>
+</tr>
+<tr>
+<td><code class="nb">extra_tags</code> [<code class="nb">[]</code>]</td>
+<td>Extra search criteria from the tags (<code class="nb">barcode</code>, <code class="nb">catalognum</code>, <code class="nb">country</code>, <code class="nb">label</code>, <code class="nb">media</code>, <code class="nb">year</code>, <code class="nb">tracks</code>, <code class="nb">alias</code>).</td>
+</tr>
+<tr>
+<td><code class="nb">genres</code> [<code class="nb">no</code>], <code class="nb">genres_tag</code> [<code class="nb">genre</code>], <code class="nb">external_ids</code>, <code class="nb">aliases_as_credits</code> [<code class="nb">no</code>], <code class="nb">search_query_ascii</code> [<code class="nb">no</code>], <code class="nb">data_source_mismatch_penalty</code> [<code class="nb">0.5</code>]</td>
+<td>Do not affect which server is used.</td>
+</tr>
+</tbody>
+</table></div>
+<p>How <code class="nb">host</code> is interpreted (<code>beetsplug/_utils/musicbrainz.py:593-613</code>):</p>
+<ul>
+<li>If <code class="nb">host</code> is exactly <code class="nb">musicbrainz.org</code>, beets uses <code class="nb">https://musicbrainz.org</code> and one request per second, and <strong>ignores <code class="nb">https</code>, <code class="nb">ratelimit</code> and <code class="nb">ratelimit_interval</code></strong>.</li>
+<li>Any other value, including <code class="nb">MusicBrainz.org</code> or <code class="nb">musicbrainz.org:443</code>, is a custom host: <code class="nb">http://</code> unless <code class="nb">https: yes</code>, and <code>ratelimit / ratelimit_interval</code> requests per second. <strong>The default of one request per second therefore also applies to a mirror</strong> unless <code class="nb">ratelimit</code> is raised.</li>
+</ul>
+<h3 id="rate-limiting">Rate limiting<a class="anchor" href="#rate-limiting" aria-label="Link to this section">#</a></h3>
+<p>Two limiters are stacked, and only the first is configurable:</p>
+<ol type="1">
+<li><code>LimiterTimeoutSession(per_second=ratelimit / ratelimit_interval)</code>, a sliding one-second window from requests-ratelimiter (<code>beetsplug/_utils/musicbrainz.py:619</code>).</li>
+<li><code>RateLimitAdapter(rate_limit=0.25)</code>, mounted on the session for <code class="nb">http://</code> and <code class="nb">https://</code>: at least 0.25 s between the starts of two requests (<code>beetsplug/_utils/requests.py:89</code>, <code class="nb">106-137</code>). There is no option for it; <a href="#the-localbrainz-plugin">the localbrainz plugin</a> replaces it for a private mirror.</li>
+</ol>
+<p>Measured against a server on loopback that answers in a millisecond:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th>Configuration</th>
+<th>Gap between the starts of consecutive requests</th>
+<th>Requests per second</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">host</code> only</td>
+<td>1.05 s</td>
+<td>0.95</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit: 3</code></td>
+<td>0.25 s, 0.25 s, 0.55 s, repeating</td>
+<td>3</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit: 100</code></td>
+<td>0.250 s</td>
+<td>4</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit: 1</code>, <code class="nb">ratelimit_interval: 0.1</code></td>
+<td>0.250 s</td>
+<td>4</td>
+</tr>
+</tbody>
+</table></div>
+<p>A real <code class="nb">beet import</code> with <code class="nb">ratelimit: 100</code> showed the same 0.250 s gaps. So <strong>one beets process sends at most 4 requests per second to a mirror</strong>, and any <code class="nb">ratelimit</code> of 4 or more gives that maximum. The limit is per process: <code class="nb">--jobs N</code> multiplies it.</p>
+<h3 id="timeouts-retries-errors">Timeouts, retries, errors<a class="anchor" href="#timeouts-retries-errors" aria-label="Link to this section">#</a></h3>
+<ul>
+<li>Every request has a 10 s timeout (<code>beetsplug/_utils/requests.py:99</code>); there is no option for it.</li>
+<li>urllib3 retries up to 6 times on connection errors and on HTTP 429, 500, 502, 503 and 504, with exponential backoff (<code class="nb">requests.py:78-88</code>). Retries bypass both rate limiters, and the first one is immediate. A server that is down, or that keeps answering 502, costs 31 s per request before beets gives up (measured).</li>
+<li>musicbrainz.org answers 503 "busy" now and then even at one request per second: 6 of the 25 requests of the validation runs needed one retry.</li>
+<li>After the retries beets logs <code>Error searching MusicBrainz: ...</code> (observed; for a failed lookup by ID the source has <code>Error in 'MusicBrainz.&lt;method&gt;': ...</code>), treats the album as having no candidates, <strong>skips it in quiet mode and exits 0</strong> (<code>beets/metadata_plugins.py:62-76</code>, <code class="nb">405-436</code>; <code class="nb">raise_on_error: no</code> is the default). The same happens for a server that is unreachable from the start. That is why the harness counts failed requests itself.</li>
+<li>A 404 on a lookup is not an error for beets ("release not found").</li>
+<li>The User-Agent is <code>beets/2.14.1 https://beets.io/</code>.</li>
+</ul>
+<h3 id="requests">Requests<a class="anchor" href="#requests" aria-label="Link to this section">#</a></h3>
+<p>Seen in <code class="nb">http.jsonl</code> and in <code class="nb">beet-verbose.log</code> of the validation runs. All are <code class="nb">GET</code>, and beets appends <code class="nb">fmt=json</code> to each.</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>When</th>
+<th>Request</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Lookup by ID: the MBID in the tags (<code class="nb">ids</code>), and once per search result</td>
+<td><code>/ws/2/release/&lt;mbid&gt;?inc=artists+media+recordings+release-groups+labels+artist-credits+aliases+recording-level-rels+work-rels+work-level-rels+artist-rels+isrcs+url-rels+release-rels+genres+tags&amp;fmt=json</code></td>
+</tr>
+<tr>
+<td>Album search</td>
+<td><code>/ws/2/release?limit=5&amp;query=release:(&lt;album&gt;) artist:(&lt;artist&gt;)&amp;fmt=json</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>On the wire the <code class="nb">+</code> of <code class="nb">inc</code> are sent as <code class="nb">%2B</code> and the query is URL-encoded, for example <code>/ws/2/release?limit=5&amp;query=release%3A%28capacity%29+artist%3A%28big+thief%29&amp;fmt=json</code>. Search terms are lower-cased and Lucene special characters are escaped with a backslash.</p>
+<p>Seen in the full runs against the mirror (110 times in 13 922 requests), not against musicbrainz.org:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>When</th>
+<th>Request</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Album whose tracks do not all have the same artist tag, or with <code class="nb">comp</code> set</td>
+<td><code>/ws/2/release?limit=5&amp;query=release:(&lt;album&gt;) arid:(89ad4ac3\-39f7\-470e\-963a\-56509c546377)&amp;fmt=json</code>. The <code class="nb">arid</code> is the Various Artists MBID with its hyphens backslash-escaped; on the wire <code>...+arid%3A%2889ad4ac3%5C-39f7%5C-470e%5C-963a%5C-56509c546377%29</code>.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Read in the source, not triggered by any run:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>When</th>
+<th>Request</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Release with more than 500 tracks (none in this library; the largest album has 154)</td>
+<td><code>/ws/2/recording?release=&lt;mbid&gt;&amp;limit=100&amp;offset=&lt;n&gt;&amp;inc=artist-credits+aliases+work-rels+artist-rels+recording-rels+release-rels&amp;fmt=json</code>, in steps of 100</td>
+</tr>
+<tr>
+<td>Pseudo-release with a <code class="nb">transl-tracklisting</code> relation</td>
+<td>A second release lookup, for the actual release</td>
+</tr>
+<tr>
+<td>Singleton imports (<code class="nb">beet import -s</code>), not used by the harness</td>
+<td><code>/ws/2/recording/&lt;mbid&gt;?inc=artists+aliases+isrcs+work-level-rels+artist-rels&amp;fmt=json</code> and <code>/ws/2/recording?limit=5&amp;query=artist:(...) recording:(...) alias:(...)&amp;fmt=json</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>How many requests an album costs (<code>beets/autotag/match.py:383-451</code>):</p>
+<ul>
+<li>Tags with one release MBID on every track: one lookup. If the match is strong (distance below <code class="nb">match.strong_rec_thresh</code>, 0.04), that is all.</li>
+<li>Otherwise one search plus one lookup per result: 6 requests with the default <code class="nb">search_limit</code>.</li>
+</ul>
+<h3 id="four-things-to-know-before-reading-results">Four things to know before reading results<a class="anchor" href="#four-things-to-know-before-reading-results" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><strong>An album with a guest artist on one track is searched as a compilation.</strong> If the tracks of an album do not all carry the same <code class="nb">artist</code> tag (say "Aesop Rock" on twelve tracks and "Aesop Rock w/ Illogic" on one), beets 2.14.1 considers it a likely Various Artists release and replaces the artist in the search by the Various Artists MBID (<code>beets/autotag/source.py:27-30</code>, <code>beetsplug/musicbrainz.py:714-719</code>). The search terms are alternatives, not conditions, so the album can still be found by its title, but it is found less often: in the full <code class="nb">noids</code> run on the mirror, 96 albums by a single artist were searched this way and 24 of them (25%) were skipped, against 11% of all other albums. <code class="nb">ids</code> runs are not affected.</li>
+<li><strong>Search results are not stable on musicbrainz.org.</strong> The same query returned two different sets of five releases twelve minutes apart: the release group has many releases, and which five make the cut varies. beets then chose a different release of the same group. Two runs against the public server can therefore disagree with each other, and a mirror run can disagree with a public run for reasons that have nothing to do with the mirror. <code class="nb">compare</code> counts "same release group but different releases" separately for this reason, and says whether the candidate lists were identical. In the smoke test the mirror returned the first of those two sets, so it differed from the public run made with the second.</li>
+<li><strong>A release the server does not know is usually skipped in an <code class="nb">ids</code> run.</strong> The lookup answers 404, beets falls back to a search, and every candidate then carries an <code class="nb">album_id</code> penalty of about 0.15 because the tags still name another release. That is above the threshold for a strong recommendation. This will happen on a mirror for releases added to MusicBrainz after its data was dumped (simulated by answering 404 for one release).</li>
+<li><strong>A merged release changes its MBID.</strong> MusicBrainz answers the lookup of the old MBID with the surviving release. <code class="nb">report</code> recognises this (lookup of the library's MBID, no search, another MBID in the result) and counts it as an MBID redirect. None of the three validation albums is such a case, so this path has not been seen working.</li>
+</ul>
+<h2 id="pointing-your-own-beets-at-the-mirror">Pointing your own beets at the mirror<a class="anchor" href="#pointing-your-own-beets-at-the-mirror" aria-label="Link to this section">#</a></h2>
+<p>For beets 2.14.1, in <code class="nb">~/.config/beets/config.yaml</code>:</p>
+<div class="pre-wrap"><span class="lang">yaml</span><pre tabindex="0"><code><span class="c"># Only if you already have a `plugins:` line: it replaces beets&#39; default list</span>
+<span class="c"># (`plugins: [musicbrainz]`), so `musicbrainz` has to be in yours.</span>
+plugins: [musicbrainz, fetchart, lastgenre]
+
+musicbrainz:
+  host: 127.0.0.1:5000    <span class="c"># the mirror; host:port only, no http:// and no path</span>
+  https: no               <span class="c"># the mirror speaks plain HTTP</span>
+  ratelimit: 100          <span class="c"># requests per ratelimit_interval; the default is 1</span>
+  ratelimit_interval: 1   <span class="c"># seconds</span></code></pre></div>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Line</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">plugins</code></td>
+<td>Without a <code class="nb">plugins:</code> line of your own, nothing is needed: <code class="nb">musicbrainz</code> is loaded by default. With one, a list that lacks <code class="nb">musicbrainz</code> leaves beets without any metadata source, and every import ends in "no candidates". Check with <code class="nb">beet version</code>.</td>
+</tr>
+<tr>
+<td><code class="nb">host</code></td>
+<td>Selects the server. The value is used as is, so <code class="nb">http://127.0.0.1:5000</code> would become <code class="nb">http://http://127.0.0.1:5000</code>. Use <code class="nb">127.0.0.1</code>, not <code class="nb">localhost</code>, when beets runs in a container with host networking.</td>
+</tr>
+<tr>
+<td><code class="nb">https: no</code></td>
+<td>This is the default; it is written out because it only has an effect for a custom host.</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit: 100</code></td>
+<td><strong>Required for speed.</strong> Setting <code class="nb">host</code> alone keeps the default of one request per second, as if the mirror were the public server. Any value from 4 up is equivalent, because beets has a second, built-in limit of 4 requests per second that cannot be configured (<a href="#the-localbrainz-plugin">the localbrainz plugin</a> lifts it). Must be an integer.</td>
+</tr>
+<tr>
+<td><code class="nb">ratelimit_interval: 1</code></td>
+<td>The default, written out for clarity.</td>
+</tr>
+</tbody>
+</table></div>
+<p>What changes and what does not:</p>
+<ul>
+<li>A search-based album match costs 6 requests: 1.5 s on the mirror (measured; the ceiling of 4 requests per second accounts for 1.2 s of it), or 0.3 s with the localbrainz plugin, against 6 s or more on musicbrainz.org. An album whose tags already hold the release MBID costs one request.</li>
+<li>To go faster than 4 requests per second, add <a href="#the-localbrainz-plugin">the localbrainz plugin</a> of this repository.</li>
+<li>To go back to the public server, delete <code class="nb">host</code> (or the whole section). With <code class="nb">host: musicbrainz.org</code> the other three lines are ignored.</li>
+<li>The mirror is as fresh as its last dump or replication packet. A release added to MusicBrainz after that does not exist there: its lookup answers 404, and a re-import of files tagged with that MBID is usually skipped (see above).</li>
+<li>beets gives every request 10 s. Check with <code>beets/harness check-server --server 127.0.0.1:5000</code> that the mirror answers a full release lookup well within that.</li>
+<li><code class="nb">mbsync</code>, <code class="nb">missing</code>, <code class="nb">parentwork</code>, <code class="nb">mbpseudo</code> and <code class="nb">mbcollection</code> use the same client and follow <code class="nb">musicbrainz.host</code>. <code class="nb">mbcollection</code> edits collections on musicbrainz.org and cannot work against a mirror. <code class="nb">fetchart</code> talks to coverartarchive.org regardless. (Read in the source, not run.)</li>
+<li>MBIDs and the <code class="nb">musicbrainz.org</code> URLs beets stores are the same whichever server answered.</li>
+</ul>
+<h2 id="the-localbrainz-plugin">The localbrainz plugin<a class="anchor" href="#the-localbrainz-plugin" aria-label="Link to this section">#</a></h2>
+<p><code class="nb">plugins/localbrainz.py</code> lifts the ceiling of 4 requests per second for a private mirror. It is meant for your everyday beets configuration, and it is what <code class="nb">import --full-speed</code> loads.</p>
+<div class="pre-wrap"><span class="lang">yaml</span><pre tabindex="0"><code>pluginpath: /path/to/localbrainz/beets/plugins
+plugins: [musicbrainz, localbrainz]
+
+musicbrainz:
+  host: 127.0.0.1:5000
+  https: no
+  ratelimit: 100          <span class="c"># still applies: the plugin does not touch this limit</span>
+
+localbrainz:
+  min_interval: 0             <span class="c"># seconds between requests to the mirror (default 0)</span>
+  allow_public_address: no    <span class="c"># yes if your own mirror has a public address</span></code></pre></div>
+<p>What it does depends on <code class="nb">musicbrainz.host</code>:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th><code class="nb">musicbrainz.host</code></th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A loopback or private address, or a name that resolves only to such addresses</td>
+<td>Requests to that server are <code class="nb">min_interval</code> apart instead of 0.25 s.</td>
+</tr>
+<tr>
+<td><code class="nb">musicbrainz.org</code> in any spelling, with or without port, or a subdomain of it</td>
+<td>Nothing.</td>
+</tr>
+<tr>
+<td>Any other address that is reachable from the internet</td>
+<td>Nothing, with a warning, unless <code class="nb">allow_public_address: yes</code>.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Requests to every other host (cover art, lyrics, ...) keep beets' own spacing. <code class="nb">musicbrainz.ratelimit</code> keeps its meaning: left at its default of 1 it would still hold beets to one request per second, and the plugin says so when it loads.</p>
+<p>How it works: beets enforces the spacing in an HTTP adapter class that takes the interval as a constructor argument. Once all plugins are loaded, the plugin mounts a second instance of that class, with <code class="nb">min_interval</code>, for URLs that start with the mirror's address, on the session beets uses for MusicBrainz. No beets code is replaced. It relies on two beets internals (<code>beetsplug._utils.musicbrainz.MusicBrainzAPI</code> and <code>beetsplug._utils.requests.RateLimitAdapter</code>, as of 2.14.1); if a beets version does not have them in that shape, or <code class="nb">min_interval</code> is not a number, the plugin logs a warning and beets runs at its normal speed. <code class="nb">beet -vv version</code> shows what it did.</p>
+<p>Measured against the mirror, same albums with and without the plugin:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w4">
+<thead>
+<tr>
+<th></th>
+<th class="num">without</th>
+<th class="num">with</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>100 albums, <code class="nb">noids</code>, one process: wall time</td>
+<td class="num">150.7 s</td>
+<td class="num">31.8 s</td>
+<td>4.7 times faster</td>
+</tr>
+<tr>
+<td>... lookup time per album, median</td>
+<td class="num">1.50 s</td>
+<td class="num">0.27 s</td>
+<td></td>
+</tr>
+<tr>
+<td>... time waiting in beets' rate limiters</td>
+<td class="num">119.1 s</td>
+<td class="num">0.2 s</td>
+<td></td>
+</tr>
+<tr>
+<td>... time in requests</td>
+<td class="num">25.3 s</td>
+<td class="num">25.1 s</td>
+<td>the mirror is now what takes the time</td>
+</tr>
+<tr>
+<td>2320 albums, <code class="nb">noids</code>, <code class="nb">--jobs 8</code>: wall time</td>
+<td class="num">442 s</td>
+<td class="num">126 s</td>
+<td>3.5 times faster</td>
+</tr>
+<tr>
+<td>... requests per second, average</td>
+<td class="num">31</td>
+<td class="num">110</td>
+<td></td>
+</tr>
+<tr>
+<td>... request time, median / 95th percentile</td>
+<td class="num">0.047 s / 0.099 s</td>
+<td class="num">0.052 s / 0.111 s</td>
+<td></td>
+</tr>
+<tr>
+<td>... failed requests</td>
+<td class="num">0</td>
+<td class="num">0</td>
+<td>of 13 922 each</td>
+</tr>
+</tbody>
+</table></div>
+<p>In both pairs every album ended the same way with and without the plugin: the same release where one was chosen, the same skips, identical candidate lists.</p>
+<h2 id="design-decisions">Design decisions<a class="anchor" href="#design-decisions" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>Explicit album directories.</strong> <code class="nb">beet import</code> is given every album directory (for incoming: every release directory) as its own argument rather than the dataset root. beets otherwise merges neighbouring directories whose names look like parts of a multi-disc set (<code class="nb">... CD 1</code>, <code class="nb">BCD-2</code>), and one directory would no longer be one result. Inside a release directory beets is left to its own devices.</li>
+<li><strong><code class="nb">duplicate_action: keep</code>.</strong> By default quiet mode silently skips an album whose artist and album name are already in the library, which would count the second of two editions as a skip. With <code class="nb">keep</code> both are imported and the report says how many releases were chosen for more than one directory.</li>
+<li><strong>A passive observer plugin, <code class="nb">lbtrace</code></strong> (<code class="nb">lib/beetsplug/lbtrace.py</code>), is the only plugin besides <code class="nb">musicbrainz</code>. It listens to importer events and wraps <code class="nb">requests.Session.request</code> and <code class="nb">HTTPAdapter.send</code> to time them; it changes no decision and sends nothing. It exists because beets alone cannot say which source directory an album came from once files are copied (<code class="nb">full</code> mode), does not log request URLs, and reports a dead server as a skip. In <code class="nb">tagonly</code> mode its source mapping is cross-checked against the item paths in the library dump; a disagreement is an error in the report.</li>
+<li><strong>Errored wins over imported and skipped</strong>, as explained above.</li>
+<li><strong>Preflight.</strong> Before beets starts, the harness sends one lookup and one search for the first album, with beets' own User-Agent, <code class="nb">inc</code> list and query syntax, up to three attempts each. A dead server fails in a second instead of after 31 s per album.</li>
+<li><strong>Datasets are mounted read-only during imports</strong>, and only <code class="nb">var/beets/runs</code> is writable, so no beets setting passed with <code class="nb">--set</code> can alter a dataset. The library itself is not mounted at all for <code class="nb">import</code>.</li>
+<li><strong>Deterministic selection by hash.</strong> Albums are ordered by <code class="nb">sha256(seed, path)</code>. Adding or removing albums in the library does not reshuffle the rest, and <code class="nb">--limit 10</code> is contained in <code class="nb">--limit 20</code>. The sample is drawn in the same order, so with seed 1 its first three albums are also the three albums of <code>import --dataset stubs --limit 3</code>.</li>
+<li><strong>Ground truth is snapshotted into the run</strong> (<code class="nb">manifest.jsonl</code>), so a report does not change when the dataset is prepared again.</li>
+<li><strong>Politeness.</strong> For musicbrainz.org the rate limit is fixed at beets' own one request per second, <code class="nb">--jobs</code> is refused, other spellings of the host name are refused (beets would treat them as a private mirror), and more than 50 albums need <code class="nb">--public-ok</code>.</li>
+<li><strong><code class="nb">full</code> mode copies as reflinks and deletes the copy afterwards.</strong> The generated configuration has <code class="nb">import.reflink: auto</code>, so on btrfs or XFS the library copy shares its data with the source and beets only rewrites the tags; elsewhere beets falls back to ordinary copies. beets needs a Python module called <code class="nb">reflink</code> for this, which does not install without a compiler, so the harness brings a minimal one (<code class="nb">lib/shims/reflink.py</code>, one <code class="nb">ioctl</code>). Before the copy is deleted (unless <code class="nb">--keep-library</code>), the harness reads the tags of every copied file back and counts those that carry MusicBrainz IDs; for incoming it also checks that no source file changed size or modification time during the run. Both go into <code class="nb">run.json</code>.</li>
+<li><strong>Incoming releases are judged complete by their audio files only</strong>, and the check is repeated right before the import. See <a href="#incoming-new-music-used-where-it-is">the dataset</a>.</li>
+<li><strong>One release directory is one unit, whatever beets makes of it.</strong> Every record of the observer plugin carries the directory that was handed to <code class="nb">beet import</code>, so several albums found in one directory, or several disc directories merged into one album, are all reported under that directory.</li>
+<li><strong>No built-in location for incoming.</strong> Where new music lives is a matter of the machine, so it comes from <code class="nb">--source</code>, the environment or the untracked <code class="nb">beets/local.env</code>, never from the repository.</li>
+<li><strong>Process pool for stubs.</strong> Reading is I/O-bound but verification with mediafile is CPU-bound, so <code class="nb">prepare-stubs</code> uses worker processes, each reading one album at a time; the number of workers is the number of concurrent NFS readers.</li>
+</ul>
+<h2 id="running-at-scale">Running at scale<a class="anchor" href="#running-at-scale" aria-label="Link to this section">#</a></h2>
+<p>Measured against the mirror on 127.0.0.1 (10 server processes), stubs dataset, 2320 albums of which 2219 have ground truth:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w4">
+<thead>
+<tr>
+<th>Run</th>
+<th class="num">Requests</th>
+<th class="num">Wall time</th>
+<th class="num">Albums per minute</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">noids</code>, <code class="nb">--jobs 8</code></td>
+<td class="num">13 922</td>
+<td class="num">7 min 22 s</td>
+<td class="num">315</td>
+</tr>
+<tr>
+<td><code class="nb">noids</code>, <code class="nb">--jobs 8 --full-speed</code></td>
+<td class="num">13 922</td>
+<td class="num">2 min 6 s</td>
+<td class="num">1100</td>
+</tr>
+<tr>
+<td><code class="nb">ids</code>, <code class="nb">--jobs 8</code></td>
+<td class="num">3 632</td>
+<td class="num">2 min 9 s</td>
+<td class="num">1078</td>
+</tr>
+<tr>
+<td><code class="nb">noids</code>, 100 albums, one process</td>
+<td class="num">599</td>
+<td class="num">2 min 31 s</td>
+<td class="num">40</td>
+</tr>
+<tr>
+<td><code class="nb">noids</code>, 100 albums, one process, <code class="nb">--full-speed</code></td>
+<td class="num">599</td>
+<td class="num">32 s</td>
+<td class="num">189</td>
+</tr>
+</tbody>
+</table></div>
+<p>No request failed in any of them, and none needed a retry.</p>
+<ul>
+<li>Without <code class="nb">--full-speed</code> a beets process spends most of its time waiting for its own limiter: 1.5 s per <code class="nb">noids</code> album, of which 0.25 s is the mirror. One process then needs about an hour for the whole <code class="nb">noids</code> set; <code class="nb">--jobs N</code> divides that, because each process has its own limiter.</li>
+<li>With <code class="nb">--full-speed</code> the mirror sets the pace: a release lookup takes 0.044 s (median) with one process and 0.058 s with eight, a search 0.011 s. Eight processes made 110 requests per second on average; the 95th percentile of the request time rose from 0.08 s to 0.11 s and the slowest request took 1.1 s, far from beets' 10 s timeout.</li>
+<li>Each beets process is sequential (beets' <code class="nb">threaded</code> option runs the pipeline stages in threads, but looks albums up one after another), so the number of processes is the number of concurrent requests. More than <code class="nb">MUSICBRAINZ_SERVER_PROCESSES</code> (10 in <code class="nb">conf/defaults.env</code>) has not been tried.</li>
+<li>Against musicbrainz.org expect 7 s per album in <code class="nb">noids</code> (measured: 22 s for 3 albums, 94 s for 12) and 1 to 2 s in <code class="nb">ids</code>. 25 albums are about 150 requests.</li>
+<li>A <code class="nb">noids</code> run directory grows by about 25 KB per album (<code class="nb">beet-verbose.log</code> and <code class="nb">tasks.jsonl</code> 8 KB each, the rest less): some 60 MB for the whole library.</li>
+<li><code class="nb">--limit</code> subsets are nested, so a small run is a prefix of a larger one and <code class="nb">compare</code> can use whatever both runs have in common.</li>
+</ul>
+<h2 id="limitations">Limitations<a class="anchor" href="#limitations" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>The harness tests album imports in quiet mode with default matching settings. An interactive user who picks among candidates would get more albums tagged than "imported" shows.</li>
+<li>The sample and stubs datasets are FLAC only; albums of the library in other formats are left out. The incoming dataset takes whatever beets can read.</li>
+<li>For incoming, agreement with <code class="nb">origin.yaml</code> says whether beets picked the edition the file names, not whether <code class="nb">origin.yaml</code> is right, and a release can be the right one while differing in an attribute (a digital edition of a CD has no catalogue number). Read "differ" as "look at this one".</li>
+<li>Requests are attributed to the album whose lookup is in progress. This is exact because beets looks albums up one at a time; it would not be for a plugin that makes requests in a later pipeline stage.</li>
+<li>Stubs have a bitrate of 0 and no pictures.</li>
+<li>The 10 s request timeout and the 4 requests per second ceiling are properties of beets 2.14.1. Re-check this document when <code class="nb">BEETS_VERSION</code> is bumped; <code class="nb">constraints.txt</code> says how to refresh the dependency pins.</li>
+</ul>
+<h2 id="what-was-verified">What was verified<a class="anchor" href="#what-was-verified" aria-label="Link to this section">#</a></h2>
+<p>On 2026-12-03:</p>
+<ul>
+<li><code class="nb">build</code> from a clean state (image removed, <code class="nb">--no-cache</code>), and the automatic build when the image is missing.</li>
+<li><code class="nb">prepare-sample --albums 3</code> and the default 24 albums: 228 tracks, 5.9 GiB, copied at 116 MB/s (55 s in total over the two runs), 0 failures; audio frames of all <code class="nb">noids</code> files byte-identical to <code class="nb">orig</code>. <code class="nb">prepare-stubs --limit 40</code> and the whole library: 2320 albums, 25 456 tracks, 63 s, 0 failures, 7 albums skipped for having no FLAC. Second runs changed nothing.</li>
+<li>Stub lengths, sample rates and tags against the originals, with mediafile on 14 files including the longest and the shortest track, and with mutagen on 50 random files per run.</li>
+<li><code class="nb">import</code> and <code class="nb">report</code> against musicbrainz.org, 3 albums each: <code class="nb">noids</code> 3 imported, 2 the same release and 1 another release of the same group, 18 requests in 22 s; <code class="nb">ids</code> 3 imported, all the same release, 3 requests in 3 s. Requests were at least 1.05 s apart.</li>
+<li><code class="nb">--server 127.0.0.1:5999</code> with nothing listening: exit 4 within a second; with <code class="nb">--no-preflight</code> beets skipped all three albums after 94 s and exited 0, the harness reported 3 errored albums and exited 3.</li>
+<li>Against a local replay of recorded musicbrainz.org responses: <code class="nb">full</code> mode on the sample (tags written to the copies, sources untouched), <code class="nb">--jobs 2</code>, injected 503 responses (retried, run clean), a server answering 502 (errored after 31 s), a release answering 404, <code class="nb">--set</code>, and <code class="nb">compare</code>.</li>
+<li><code class="nb">shellcheck</code> on <code class="nb">harness</code>: clean.</li>
+<li>Against the mirror on <code class="nb">127.0.0.1:5000</code>, later the same day: the full stubs set in both variants and the speed comparisons, with the figures given under <a href="#running-at-scale">Running at scale</a> and <a href="#the-localbrainz-plugin">The localbrainz plugin</a>. <code class="nb">noids</code>: 2051 of 2320 imported; of the 2219 with ground truth 1717 the same release (77.4%), 296 another release of the same group, 3 another group, 203 skipped. <code class="nb">ids</code>: 2112 imported, 2085 of 2219 the same release, 134 skipped. On 12 albums run against both servers, 9 got the same release, 2 were skipped by both and 1 got another release of the same group.</li>
+<li>The incoming dataset, on a directory of 472 release directories: 426 complete (4975 tracks, 127 GiB; FLAC, MP3 and AAC), 46 without audio. <code>import --dataset incoming --full-speed</code>, one process, tagonly: 2 min 24 s, 2526 requests, none failed; 345 releases imported (81.0%), 81 skipped, none errored. For the 337 imported albums with an <code class="nb">origin.yaml</code>, the chosen release agreed on the label for 91.4%, the catalogue number for 65.5%, the edition year for 89.2%, the original year for 97.9% and the media for 74.1% of those where both sides have a value; for 205 nothing contradicted <code class="nb">origin.yaml</code>. The commonest difference is a CD for which beets chose the digital release of the same album. Of the 84 skipped albums, 33 had a candidate carrying the catalogue number <code class="nb">origin.yaml</code> names. beets split 2 directories into several albums (disc directories it does not recognise as one set) and skipped them.</li>
+<li><code class="nb">--mode full</code> on 8 incoming releases: 58 files copied as reflinks, all 58 carry MusicBrainz IDs afterwards (checked with mutagen as well), and 16 source files had the same SHA-256, size and modification time before and after.</li>
+<li>The localbrainz plugin against eleven <code class="nb">musicbrainz.host</code> settings without network (public names in several spellings, public and private addresses, a bad <code class="nb">min_interval</code>), and in imports as described above.</li>
+</ul>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="setup-log.html"><span class="mono">← Previous</span><strong>Setup log</strong></a><a class="next" href="claude.html"><span class="mono">Next →</span><strong>For coding agents</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#quick-start">Quick start</a></li><li><a class="h2" href="#commands">Commands</a></li><li><a class="h2" href="#datasets">Datasets</a></li><li><a class="h3" href="#sample-full-copies">sample: full copies</a></li><li><a class="h3" href="#stubs-metadata-only">stubs: metadata only</a></li><li><a class="h3" href="#incoming-new-music-used-where-it-is">incoming: new music, used where it is</a></li><li><a class="h3" href="#manifest-format">Manifest format</a></li><li><a class="h2" href="#run-directories-and-reports">Run directories and reports</a></li><li><a class="h3" href="#the-report-for-incoming">The report for incoming</a></li><li><a class="h2" href="#how-beets-2141-talks-to-musicbrainz">How beets 2.14.1 talks to MusicBrainz</a></li><li><a class="h3" href="#plugin">Plugin</a></li><li><a class="h3" href="#options">Options</a></li><li><a class="h3" href="#rate-limiting">Rate limiting</a></li><li><a class="h3" href="#timeouts-retries-errors">Timeouts, retries, errors</a></li><li><a class="h3" href="#requests">Requests</a></li><li><a class="h3" href="#four-things-to-know-before-reading-results">Four things to know before reading results</a></li><li><a class="h2" href="#pointing-your-own-beets-at-the-mirror">Pointing your own beets at the mirror</a></li><li><a class="h2" href="#the-localbrainz-plugin">The localbrainz plugin</a></li><li><a class="h2" href="#design-decisions">Design decisions</a></li><li><a class="h2" href="#running-at-scale">Running at scale</a></li><li><a class="h2" href="#limitations">Limitations</a></li><li><a class="h2" href="#what-was-verified">What was verified</a></li></ul></aside>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

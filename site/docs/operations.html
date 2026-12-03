@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Operations · localbrainz</title>
+<meta name="description" content="Everything goes through ./mb in the repository root; ./mb help lists the commands. The stack is five containers in the pod pod_localbrainz:">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html" aria-current="page">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html" aria-current="page">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / Operations</div>
+      <h1>Operations</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/docs/operations.md">docs/operations.md</a></div>
+    </div>
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#everyday-use">Everyday use</a></li><li><a class="h2" href="#start-automatically">Start automatically</a></li><li><a class="h2" href="#replication">Replication</a></li><li><a class="h2" href="#search-indexes">Search indexes</a></li><li><a class="h2" href="#refresh-from-a-new-dump">Refresh from a new dump</a></li><li><a class="h2" href="#expose-the-mirror-on-the-lan">Expose the mirror on the LAN</a></li><li><a class="h2" href="#configuration">Configuration</a></li><li><a class="h2" href="#upgrade">Upgrade</a></li><li><a class="h2" href="#disk-space">Disk space</a></li><li><a class="h2" href="#remove-everything">Remove everything</a></li><li><a class="h2" href="#troubleshooting">Troubleshooting</a></li></ul></details>
+    <article class="prose">
+<p>Everything goes through <code class="nb">./mb</code> in the repository root; <code class="nb">./mb help</code> lists the commands. The stack is five containers in the pod <code class="nb">pod_localbrainz</code>:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th>Service</th>
+<th>Container</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">db</code></td>
+<td><code class="nb">localbrainz_db_1</code></td>
+<td>PostgreSQL 18 with the MusicBrainz database</td>
+</tr>
+<tr>
+<td><code class="nb">musicbrainz</code></td>
+<td><code class="nb">localbrainz_musicbrainz_1</code></td>
+<td>MusicBrainz Server: website and web service on port 5000; runs the replication cron job</td>
+</tr>
+<tr>
+<td><code class="nb">search</code></td>
+<td><code class="nb">localbrainz_search_1</code></td>
+<td>Solr 9 (SolrCloud, one node) with the search indexes</td>
+</tr>
+<tr>
+<td><code class="nb">indexer</code></td>
+<td><code class="nb">localbrainz_indexer_1</code></td>
+<td>SIR: keeps the search indexes in step with the database</td>
+</tr>
+<tr>
+<td><code class="nb">valkey</code></td>
+<td><code class="nb">localbrainz_valkey_1</code></td>
+<td>Cache and sessions for the server</td>
+</tr>
+</tbody>
+</table></div>
+<p>Only the web server is reachable from outside the pod: <code class="nb">http://127.0.0.1:5000</code> and <code class="nb">http://[::1]:5000</code>, so <code class="nb">http://localhost:5000</code> works either way.</p>
+<h2 id="everyday-use">Everyday use<a class="anchor" href="#everyday-use" aria-label="Link to this section">#</a></h2>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb status        <span class="c"># what is running, how fresh the data is, index sizes</span>
+./mb up            <span class="c"># create/start everything; also applies configuration changes</span>
+./mb stop          <span class="c"># stop the containers (under 2 seconds, clean)</span>
+./mb down          <span class="c"># stop and remove the containers; data volumes stay</span>
+./mb logs -f musicbrainz
+./mb smoke         <span class="c"># the requests beets sends, checked end to end</span>
+./mb psql          <span class="c"># psql in the database</span>
+./mb exec search bash   <span class="c"># a shell in a service&#39;s container</span></code></pre></div>
+<p>After <code class="nb">./mb up</code> the web service and search answer within about 10 seconds. Idle, the stack holds about 7.5 GB of memory (Solr 3.8, PostgreSQL 2.3, the server 1.1) and no CPU.</p>
+<p><code class="nb">./mb status</code> shows, among other things:</p>
+<ul>
+<li><code class="nb">data as of</code>: the time of the last applied replication packet, or of the dump if replication never ran.</li>
+<li><code class="nb">index queue</code>: change records waiting for the indexer. <code class="nb">pending</code> should drop to zero shortly after each replication run; <code class="nb">failing</code> rows need attention (see <a href="#search-indexes">Search indexes</a>).</li>
+<li><code class="nb">search</code>: documents per Solr collection. <code class="nb">editor</code> is always empty on a mirror.</li>
+</ul>
+<h2 id="start-automatically">Start automatically<a class="anchor" href="#start-automatically" aria-label="Link to this section">#</a></h2>
+<p>Nothing starts by itself until you ask for it:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb service install     <span class="c"># systemd user unit, enabled: starts the stack at login</span>
+./mb service uninstall</code></pre></div>
+<p>The unit is <code class="nb">localbrainz.service</code> (<code>systemctl --user status localbrainz</code>). It runs <code class="nb">./mb up</code> at login and <code class="nb">./mb stop</code> at logout or shutdown.</p>
+<p>To have it running from boot, before anyone logs in, also enable lingering for your user. That is a system setting which starts all your enabled user units at boot, so it is yours to choose:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>loginctl enable-linger &quot;$USER&quot;</code></pre></div>
+<h2 id="replication">Replication<a class="anchor" href="#replication" aria-label="Link to this section">#</a></h2>
+<p>Without replication the mirror is a snapshot of the day the dump was made. Replication applies MetaBrainz's hourly change packets and needs a personal access token.</p>
+<ol type="1">
+<li><p>Sign in at <a class="ext" href="https://metabrainz.org">https://metabrainz.org</a> (since July 2026 this is the same account as on musicbrainz.org; the e-mail address must be verified).</p></li>
+<li><p>Open <a class="ext" href="https://metabrainz.org/supporters/account-type">https://metabrainz.org/supporters/account-type</a> and pick the tier that fits your use. "Non-commercial" is free and active at once; commercial tiers wait for approval.</p></li>
+<li><p>On <a class="ext" href="https://metabrainz.org/profile">https://metabrainz.org/profile</a>, under "Live Data Feed Access Token", press "Generate New Token". It is 40 letters and digits. Generating another one revokes it.</p></li>
+<li><p>Save it; it goes to <code>secrets/metabrainz_access_token</code> (mode 600, gitignored) and nowhere else:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb token        <span class="c"># prompts without echo; or: ./mb token &lt; file</span></code></pre></div></li>
+<li><p>Apply it and catch up:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb up           <span class="c"># recreates the server container with the token and the cron job</span>
+./mb replicate    <span class="c"># applies every outstanding packet now, and shows the log</span></code></pre></div></li>
+</ol>
+<p>From then on the cron job in the <code class="nb">musicbrainz</code> container replicates every hour at a quarter past (<code class="nb">conf/replication.cron</code>, times in UTC). The log is <code class="nb">mirror.log</code> in that container:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb exec musicbrainz tail -n 50 mirror.log</code></pre></div>
+<p>To stop replicating, delete <code>secrets/metabrainz_access_token</code> and run <code class="nb">./mb up</code>.</p>
+<p>Things to know:</p>
+<ul>
+<li>Packets are applied in order. After the machine has been off, the next run takes longer; MetaBrainz keeps old packets for a long time, so a few weeks are not a problem.</li>
+<li>A database schema change (about twice a year, announced on <a class="ext" href="https://blog.metabrainz.org">https://blog.metabrainz.org</a>) stops replication until the mirror is upgraded; see <a href="#upgrade">Upgrade</a>.</li>
+<li>Whether MetaBrainz is producing packets: <a class="ext" href="https://metabrainz.org/api/musicbrainz/replication-check">https://metabrainz.org/api/musicbrainz/replication-check</a>.</li>
+<li>The first replication run also evens out the small difference between the database dump and the search archives (decision 14).</li>
+</ul>
+<p>What was tested here: everything up to the request to MetaBrainz. With a dummy token the server container sees the token and the crontab; <code class="nb">./mb replicate</code> refuses clearly without one. An actual packet has not been applied, because there is no token yet.</p>
+<h2 id="search-indexes">Search indexes<a class="anchor" href="#search-indexes" aria-label="Link to this section">#</a></h2>
+<p>The indexes were restored from MetaBrainz's archives. From then on the <code class="nb">indexer</code> service keeps them current: a trigger copies every replicated change into the table <code class="nb">sir.pending_data</code>, and the indexer polls it every five seconds and updates Solr, where changes become searchable within ten seconds.</p>
+<p>Check that chain at any time, without a token and without changing data:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>tools/test-live-indexing.sh</code></pre></div>
+<p>Upstream calls live indexing on mirrors experimental. What can go wrong and what to do:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Cause</th>
+<th>Remedy</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">index queue</code> shows <code class="nb">failing</code> rows</td>
+<td>A row failed four times and is now skipped, typically "Index limit exceeded" after a change that touches several hundred thousand documents</td>
+<td>Look: <code>./mb psql -c "SELECT seqid, tablename, attempts, failure_reason FROM sir.pending_data WHERE attempts &gt; 0"</code>. Retry: <code>./mb psql -c "UPDATE sir.pending_data SET attempts = 0, last_attempted = NULL WHERE attempts &gt; 0"</code>. Or rebuild that entity type</td>
+</tr>
+<tr>
+<td><code class="nb">pending</code> keeps growing</td>
+<td>The indexer is not running or cannot reach Solr</td>
+<td><code class="nb">./mb logs indexer</code>, <code class="nb">./mb up</code></td>
+</tr>
+<tr>
+<td>Search misses things the database has</td>
+<td>Drift: a change the indexer lost, or one of the few documents missing from MetaBrainz's own index</td>
+<td>Rebuild from the database</td>
+</tr>
+</tbody>
+</table></div>
+<p>Rebuilding from the database is always safe, takes hours for everything and can be limited to entity types:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb reindex                              <span class="c"># everything</span>
+./mb reindex release release-group recording artist   <span class="c"># what beets and people search most</span></code></pre></div>
+<p>Entity types: <code>annotation area artist cdstub editor event instrument label place recording release release-group series tag url work</code>.</p>
+<h2 id="refresh-from-a-new-dump">Refresh from a new dump<a class="anchor" href="#refresh-from-a-new-dump" aria-label="Link to this section">#</a></h2>
+<p>MetaBrainz publishes a full dump and matching search archives on Wednesdays and Saturdays. To replace the whole mirror with the newest pair (no token needed):</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb bootstrap --recreate</code></pre></div>
+<p>It downloads and verifies about 77 GB first, and only then removes the database and the indexes and rebuilds both; the mirror is down for roughly half an hour of the total. Timings from the first setup on this machine: download 38 minutes (limited by the remote side), import 27 minutes, index restore 4 minutes.</p>
+<h2 id="expose-the-mirror-on-the-lan">Expose the mirror on the LAN<a class="anchor" href="#expose-the-mirror-on-the-lan" aria-label="Link to this section">#</a></h2>
+<p>By default only this machine can reach the mirror. To let another host use it (for example beets running next to the music library), create <code class="nb">local.env</code>:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code><span class="c"># local.env</span>
+MUSICBRAINZ_DOCKER_HOST_IPADDRCOL=       <span class="c"># empty: all IPv4 interfaces; or one address followed by a colon, e.g. 192.168.1.10:</span></code></pre></div>
+<p>then <code class="nb">./mb up</code>, and allow the port through the host firewall for the clients that need it, for example with ufw:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>sudo ufw allow from 192.168.1.0/24 to any port 5000 proto tcp</code></pre></div>
+<p>beets on the other host then uses <code>host: &lt;this machine&gt;:5000</code>.</p>
+<p>The web service works as is. Only if you also want to <em>browse</em> the mirror from another machine, set <code class="nb">MUSICBRAINZ_WEB_SERVER_HOST</code> to the name or address those browsers use: the server builds its links and static resource URLs from it.</p>
+<p>The mirror has no authentication and was not hardened for untrusted networks. Do not expose it to the internet.</p>
+<h2 id="configuration">Configuration<a class="anchor" href="#configuration" aria-label="Link to this section">#</a></h2>
+<p>Defaults live in <code class="nb">conf/defaults.env</code>, each with a comment. Override any of them in <code class="nb">local.env</code> (same syntax, untracked) and run <code class="nb">./mb up</code>; containers whose configuration changed are recreated.</p>
+<h2 id="upgrade">Upgrade<a class="anchor" href="#upgrade" aria-label="Link to this section">#</a></h2>
+<p>Upstream publishes releases as git tags, with notes at <a class="ext" href="https://github.com/metabrainz/musicbrainz-docker/releases">https://github.com/metabrainz/musicbrainz-docker/releases</a>. A routine upgrade:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>git -C musicbrainz-docker fetch --tags
+git -C musicbrainz-docker checkout &lt;new tag&gt;
+./mb build
+./mb up
+./mb smoke
+git add musicbrainz-docker &amp;&amp; git commit -m &quot;Upgrade musicbrainz-docker to &lt;new tag&gt;&quot;</code></pre></div>
+<p>Read the release notes first. Where they say <code class="nb">docker compose ...</code>, use <code class="nb">./mb compose ...</code>; where they say <code class="nb">admin/configure add ...</code>, nothing is needed (see <a href="../docs/podman.html">podman.md</a>).</p>
+<p>Two kinds of release need more than that:</p>
+<ul>
+<li><p><strong>Database schema change.</strong> Upstream's procedure uses its <code class="nb">admin/</code> scripts, which do not run under podman-compose. For a pure mirror the simple, reliable route is: move the pin, <code class="nb">./mb build</code>, <code class="nb">./mb bootstrap --recreate</code>. Nothing in the database is local, so a fresh import loses nothing. The next schema change is announced for the first half of 2027.</p></li>
+<li><p><strong>Search server change.</strong> MetaBrainz has announced Solr 10 and SIR 6 for <strong>15 December 2026</strong>, and that mirrors need a complete reindex afterwards. Replication is not affected and the mirror keeps working on the current versions. But from that date <code class="nb">./mb bootstrap --recreate</code> may download search archives the pinned Solr 9 cannot load. Before refreshing after 15 December: move the pin to the release that brings Solr 10 and <code class="nb">./mb build</code> first. If that is not possible, import only the database and build the indexes locally (hours):</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb fetch db
+./mb compose down
+podman volume rm localbrainz_pgdata localbrainz_solrdata
+./mb import-db
+./mb sir-setup
+./mb up
+./mb reindex</code></pre></div></li>
+</ul>
+<h2 id="disk-space">Disk space<a class="anchor" href="#disk-space" aria-label="Link to this section">#</a></h2>
+<p>On this machine: database 87 GB, search indexes 106 GB, downloads 77 GB, images 6 GB.</p>
+<ul>
+<li><code class="nb">./mb prune-dumps</code> deletes the downloads once the mirror works.</li>
+<li>Old images accumulate with upgrades: <code class="nb">podman image prune</code>.</li>
+<li>Volumes: <code>podman volume ls --filter name=localbrainz</code>; sizes: <code class="nb">podman system df -v</code>.</li>
+</ul>
+<h2 id="remove-everything">Remove everything<a class="anchor" href="#remove-everything" aria-label="Link to this section">#</a></h2>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb service uninstall             <span class="c"># if it was installed</span>
+./mb compose down --volumes        <span class="c"># containers, pod, network and all four volumes</span>
+podman image rm localhost/localbrainz_musicbrainz localhost/localbrainz_indexer \
+  localhost/musicbrainz-docker_db:18 localhost/musicbrainz-docker_search:4.1.0 \
+  localhost/localbrainz-beets</code></pre></div>
+<h2 id="troubleshooting">Troubleshooting<a class="anchor" href="#troubleshooting" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Look at</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>beets: connection refused</td>
+<td><code class="nb">./mb status</code>; the stack is not started automatically unless <code class="nb">./mb service install</code> was run</td>
+</tr>
+<tr>
+<td>Web service answers, searches return nothing or error</td>
+<td><code class="nb">./mb logs search</code>; Solr needs a few seconds after start</td>
+</tr>
+<tr>
+<td><code class="nb">mb: submodule missing</code></td>
+<td><code class="nb">git submodule update --init</code></td>
+</tr>
+<tr>
+<td>A command says a short image name cannot be resolved</td>
+<td>Run it through <code class="nb">./mb compose ...</code>, which sets the registry configuration</td>
+</tr>
+<tr>
+<td>Replication stopped</td>
+<td><code>./mb exec musicbrainz tail mirror.log</code>; a schema change needs an <a href="#upgrade">upgrade</a></td>
+</tr>
+<tr>
+<td>Something else</td>
+<td><code class="nb">./mb logs &lt;service&gt;</code>, upstream's <code>musicbrainz-docker/TROUBLESHOOTING.md</code></td>
+</tr>
+</tbody>
+</table></div>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="readme.html"><span class="mono">← Previous</span><strong>README</strong></a><a class="next" href="beets.html"><span class="mono">Next →</span><strong>beets</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#everyday-use">Everyday use</a></li><li><a class="h2" href="#start-automatically">Start automatically</a></li><li><a class="h2" href="#replication">Replication</a></li><li><a class="h2" href="#search-indexes">Search indexes</a></li><li><a class="h2" href="#refresh-from-a-new-dump">Refresh from a new dump</a></li><li><a class="h2" href="#expose-the-mirror-on-the-lan">Expose the mirror on the LAN</a></li><li><a class="h2" href="#configuration">Configuration</a></li><li><a class="h2" href="#upgrade">Upgrade</a></li><li><a class="h2" href="#disk-space">Disk space</a></li><li><a class="h2" href="#remove-everything">Remove everything</a></li><li><a class="h2" href="#troubleshooting">Troubleshooting</a></li></ul></aside>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

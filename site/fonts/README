@@ -1,0 +1,15 @@
+Fonts used by this site, served from here so that no page needs the network.
+All three families are licensed under the SIL Open Font License, version 1.1
+(https://openfontlicense.org).
+
+fraunces.woff2, fraunces-italic.woff2
+    Fraunces (variable), Copyright The Fraunces Project Authors
+    https://github.com/undercasetype/Fraunces
+
+inter.woff2
+    Inter (variable), Copyright The Inter Project Authors
+    https://github.com/rsms/inter
+
+jetbrains-mono.woff2
+    JetBrains Mono (variable), Copyright The JetBrains Mono Project Authors
+    https://github.com/JetBrains/JetBrainsMono

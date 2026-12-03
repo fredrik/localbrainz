@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setup log · localbrainz</title>
+<meta name="description" content="What the first setup (3 December 2026, on a desktop machine) actually did. Times are UTC.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html" aria-current="page">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html" aria-current="page">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / Setup log</div>
+      <h1>Setup log</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/docs/setup-log.md">docs/setup-log.md</a></div>
+    </div>
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#versions">Versions</a></li><li><a class="h2" href="#data">Data</a></li><li><a class="h2" href="#timeline">Timeline</a></li><li><a class="h2" href="#problems-met-on-the-way">Problems met on the way</a></li><li><a class="h2" href="#checks-that-passed">Checks that passed</a></li><li><a class="h2" href="#load">Load</a></li></ul></details>
+    <article class="prose">
+<p>What the first setup (3 December 2026, on a desktop machine) actually did. Times are UTC.</p>
+<h2 id="versions">Versions<a class="anchor" href="#versions" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<tbody>
+<tr>
+<td>musicbrainz-docker</td>
+<td><code class="nb">v-2026-09-21.0</code> (MusicBrainz Server v-2026-09-21.0, database schema 31)</td>
+</tr>
+<tr>
+<td>PostgreSQL</td>
+<td>18.3</td>
+</tr>
+<tr>
+<td>Solr</td>
+<td>9.7.0 (mb-solr 4.1.0), SolrCloud with embedded ZooKeeper</td>
+</tr>
+<tr>
+<td>Search indexer (SIR)</td>
+<td>5.0.0-rc.3 (identical to 5.0.0)</td>
+</tr>
+<tr>
+<td>Valkey</td>
+<td>9</td>
+</tr>
+<tr>
+<td>podman / podman-compose</td>
+<td>6.2.1 / 1.6.0, rootless, cgroup v2, btrfs</td>
+</tr>
+<tr>
+<td>beets (test harness)</td>
+<td>2.14.1</td>
+</tr>
+<tr>
+<td>Host</td>
+<td>32 threads, 60 GB RAM, NVMe</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="data">Data<a class="anchor" href="#data" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<tbody>
+<tr>
+<td>Database dump</td>
+<td><code class="nb">20261202-002233</code> (replication sequence 190935, data as of 2026-12-02 00:22 UTC)</td>
+</tr>
+<tr>
+<td>Search index archives</td>
+<td><code class="nb">20261202-041005</code></td>
+</tr>
+<tr>
+<td>Artists / release groups / releases / recordings</td>
+<td>3 058 617 / 4 681 825 / 5 977 613 / 41 212 734</td>
+</tr>
+<tr>
+<td>Database size</td>
+<td>70 GB (87 GB volume including WAL)</td>
+</tr>
+<tr>
+<td>Search indexes</td>
+<td>106 GB; recording 41.2 M documents in four shards, release 6.0 M, url 23.4 M</td>
+</tr>
+<tr>
+<td>Downloads</td>
+<td>8.1 GB database dump, 69 GB index archives</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="timeline">Timeline<a class="anchor" href="#timeline" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th>Time</th>
+<th>Step</th>
+<th>Duration</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>15:25</td>
+<td>Images pulled and built (server image is 3.8 GB)</td>
+<td>about 3 min</td>
+</tr>
+<tr>
+<td>15:37</td>
+<td><code class="nb">./mb fetch db</code>: 7 files, SHA-256 verified</td>
+<td>3 min</td>
+</tr>
+<tr>
+<td>15:37</td>
+<td><code class="nb">./mb fetch search</code>: 15 archives, SHA-256 verified. 75 MB/s for the first 60 GB, then 6 MB/s on the remote side</td>
+<td>38 min</td>
+</tr>
+<tr>
+<td>15:40</td>
+<td><code class="nb">./mb import-db</code></td>
+<td>27 min in total</td>
+</tr>
+<tr>
+<td></td>
+<td>unpack <code class="nb">mbdump.tar.bz2</code> (single-threaded bzip2)</td>
+<td>8 min</td>
+</tr>
+<tr>
+<td></td>
+<td>load 190 tables</td>
+<td>8 min</td>
+</tr>
+<tr>
+<td></td>
+<td>primary keys</td>
+<td>76 s</td>
+</tr>
+<tr>
+<td></td>
+<td>indexes (2 GB sort memory, 4 parallel workers)</td>
+<td>2 min 39 s</td>
+</tr>
+<tr>
+<td></td>
+<td>mirror indexes, views, triggers, replication setup, vacuum</td>
+<td>2 min 30 s</td>
+</tr>
+<tr>
+<td></td>
+<td>materialized tables</td>
+<td>4 min</td>
+</tr>
+<tr>
+<td>16:08</td>
+<td><code class="nb">./mb sir-setup</code></td>
+<td>1 s</td>
+</tr>
+<tr>
+<td>16:10</td>
+<td>Web server started for the first time; lookups answering</td>
+<td></td>
+</tr>
+<tr>
+<td>16:16</td>
+<td><code class="nb">./mb load-search</code>: all 15 collections restored</td>
+<td>3 min 42 s</td>
+</tr>
+<tr>
+<td>16:21</td>
+<td><code class="nb">./mb smoke</code> passes</td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<p>The download ran in parallel with the import. Run one after the other, as <code class="nb">./mb bootstrap</code> does, the same steps take about 70 minutes.</p>
+<h2 id="problems-met-on-the-way">Problems met on the way<a class="anchor" href="#problems-met-on-the-way" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Problem</th>
+<th>Resolution</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>podman-compose ignores <code class="nb">COMPOSE_FILE</code> in <code class="nb">.env</code>; upstream's admin scripts need Docker</td>
+<td><code class="nb">./mb</code> (decision 2)</td>
+</tr>
+<tr>
+<td>Short image names do not resolve</td>
+<td>project-local <code class="nb">registries.conf</code> (decision 3)</td>
+</tr>
+<tr>
+<td>The download scripts ask a data-use question the setup agent may not answer</td>
+<td>own download step that prints the notice (decision 6)</td>
+</tr>
+<tr>
+<td><code class="nb">podman-compose --dry-run up</code> created volumes and a network</td>
+<td>removed; noted in podman.md</td>
+</tr>
+<tr>
+<td>Solr could not read the downloaded archives (volume re-owned by root)</td>
+<td><code class="nb">load-search</code> restores the owner</td>
+</tr>
+<tr>
+<td><code class="nb">/select?q=*:*</code> reported empty collections</td>
+<td><code class="nb">/advanced</code> is the Lucene handler</td>
+</tr>
+<tr>
+<td>PostgreSQL needed two minutes to shut down after the import</td>
+<td>explicit <code class="nb">CHECKPOINT</code> at the end of <code class="nb">import-db</code></td>
+</tr>
+<tr>
+<td><code class="nb">./mb stop</code> took 134 s and Solr was killed every time</td>
+<td>exec-form command and init process (decision 11)</td>
+</tr>
+<tr>
+<td>The archives are four hours newer than the dump</td>
+<td>documented; replication evens it out (decision 14)</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="checks-that-passed">Checks that passed<a class="anchor" href="#checks-that-passed" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><code class="nb">./mb smoke</code>: the six request shapes beets 2.14 sends, chained so that an MBID found through Solr must resolve in PostgreSQL.</li>
+<li><code class="nb">tools/test-live-indexing.sh</code>: a synthetic change record travels from <code class="nb">dbmirror2.pending_data</code> through the trigger and the indexer into Solr and is searchable after 16 to 28 seconds.</li>
+<li><code class="nb">./mb reindex instrument</code>: the collection is rebuilt from the database in a second (1064 documents).</li>
+<li>Stop and start: <code class="nb">./mb stop</code> 1.7 s with PostgreSQL and Solr shutting down cleanly; after <code class="nb">./mb up</code>, lookups and search answer within 9 s.</li>
+<li>Replication wiring with a dummy token in a one-off container: the server's configuration reads a well-formed token from <code class="nb">/run/secrets</code>, the crontab is mounted. No request was sent to MetaBrainz, and the dummy was removed. Applying a real packet remains untested until there is a token.</li>
+<li><code class="nb">http://127.0.0.1:5000</code>, <code class="nb">http://[::1]:5000</code> and <code class="nb">http://localhost:5000</code> all answer.</li>
+</ul>
+<h2 id="load">Load<a class="anchor" href="#load" aria-label="Link to this section">#</a></h2>
+<p><code class="nb">tools/bench.sh</code>, random official releases from the mirror's own database, beets' request shapes:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w5">
+<thead>
+<tr>
+<th>Request</th>
+<th>Concurrency</th>
+<th>Requests/s</th>
+<th>Median</th>
+<th>p95</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Release lookup</td>
+<td>1</td>
+<td>18</td>
+<td>43 ms</td>
+<td>107 ms</td>
+</tr>
+<tr>
+<td>Release lookup</td>
+<td>8</td>
+<td>137</td>
+<td>46 ms</td>
+<td>104 ms</td>
+</tr>
+<tr>
+<td>Release lookup</td>
+<td>16</td>
+<td>166</td>
+<td>83 ms</td>
+<td>156 ms</td>
+</tr>
+<tr>
+<td>Release search</td>
+<td>1</td>
+<td>87</td>
+<td>9 ms</td>
+<td>14 ms</td>
+</tr>
+<tr>
+<td>Release search</td>
+<td>8</td>
+<td>604</td>
+<td>9 ms</td>
+<td>19 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>No request failed or was refused at any concurrency: the server has no rate limiter (MusicBrainz removed it from the server code in 2016; the public site limits at its gateways). The ten server processes saturate between 8 and 16 parallel lookups.</p>
+<p>beets results are in <a href="../docs/beets.html">beets.md</a>.</p>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="podman.html"><span class="mono">← Previous</span><strong>Podman</strong></a><a class="next" href="beets-harness.html"><span class="mono">Next →</span><strong>beets test harness</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#versions">Versions</a></li><li><a class="h2" href="#data">Data</a></li><li><a class="h2" href="#timeline">Timeline</a></li><li><a class="h2" href="#problems-met-on-the-way">Problems met on the way</a></li><li><a class="h2" href="#checks-that-passed">Checks that passed</a></li><li><a class="h2" href="#load">Load</a></li></ul></aside>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

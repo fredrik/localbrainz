@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLAUDE.md · localbrainz</title>
+<meta name="description" content="Guidance for coding agents working in this repository.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html" aria-current="page">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html" aria-current="page">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / For coding agents</div>
+      <h1>CLAUDE.md</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/CLAUDE.md">CLAUDE.md</a></div>
+    </div>
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#what-this-is">What this is</a></li><li><a class="h2" href="#commands">Commands</a></li><li><a class="h2" href="#rules">Rules</a></li><li><a class="h2" href="#things-that-are-easy-to-get-wrong">Things that are easy to get wrong</a></li></ul></details>
+    <article class="prose">
+<p>Guidance for coding agents working in this repository.</p>
+<h2 id="what-this-is">What this is<a class="anchor" href="#what-this-is" aria-label="Link to this section">#</a></h2>
+<p>A local MusicBrainz mirror for beets, run with rootless podman on this machine. Upstream's compose project lives in the <code class="nb">musicbrainz-docker/</code> submodule and is never edited; this repository adds the wrapper (<code class="nb">./mb</code>), compose overrides, a beets test harness and documentation.</p>
+<p>Read <code class="nb">README.md</code> first. <code class="nb">docs/decisions.md</code> explains every non-obvious choice; check it before "fixing" something that looks odd. <code class="nb">docs/podman.md</code> lists where podman behaves differently from the Docker that upstream documents.</p>
+<h2 id="commands">Commands<a class="anchor" href="#commands" aria-label="Link to this section">#</a></h2>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb status                    <span class="c"># state of the stack and the data</span>
+./mb smoke                     <span class="c"># the requests beets sends, checked end to end</span>
+./mb compose config            <span class="c"># the merged compose configuration</span>
+tools/test-live-indexing.sh    <span class="c"># database change -&gt; Solr, without replication</span>
+tools/bench.sh -n 500 -c 8     <span class="c"># load test: lookups and searches</span>
+beets/harness help             <span class="c"># beets in a throwaway container (beets/README.md)</span></code></pre></div>
+<p>Lint (there is no shellcheck on the host):</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>bash -n mb
+podman run --rm -v &quot;$PWD:/mnt:ro&quot; -w /mnt docker.io/koalaman/shellcheck:stable \
+  -x mb container/*.sh tools/*.sh beets/harness</code></pre></div>
+<h2 id="rules">Rules<a class="anchor" href="#rules" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Never edit files inside <code class="nb">musicbrainz-docker/</code>. Change behaviour with <code class="nb">compose/localbrainz.yml</code> and variables in <code class="nb">conf/defaults.env</code>.</li>
+<li>Always run compose through <code class="nb">./mb compose ...</code>. Plain <code class="nb">podman-compose</code> in the submodule directory uses another project name and none of the overrides, and podman-compose ignores <code class="nb">COMPOSE_FILE</code> written to a <code class="nb">.env</code> file.</li>
+<li><code class="nb">./mb</code> and <code class="nb">beets/harness</code> can run for a long time, and bash reads scripts while executing them. Never rewrite either in place while one is running: write <code class="nb">mb.new</code>, lint it, then <code class="nb">mv mb.new mb</code>.</li>
+<li>A plain <code class="nb">./mb up</code> recreates every container whose configuration changed, including the database. Do not run it while an import, a restore or someone else's test is using the stack.</li>
+<li>Do not answer MetaBrainz's commercial/non-commercial data-use question on the user's behalf (no <code class="nb">.for-non-commercial-use</code> marker, no piped answers), and do not send made-up tokens to metabrainz.org. See decisions 6 and 9.</li>
+<li>Do not install or enable the systemd unit, change firewall rules or enable lingering without being asked: those are the user's calls (decision 15).</li>
+<li>The user's music directories (the library and the incoming downloads; see <code class="nb">CLAUDE.local.md</code> on the machine) are read-only, always. Mount them <code class="nb">:ro</code>; test output goes to <code class="nb">var/</code>.</li>
+<li>Nothing large goes to <code class="nb">/tmp</code>, which may be a RAM-backed tmpfs; use <code class="nb">var/</code> (gitignored).</li>
+<li>This repository is public. Machine-specific facts (host names, addresses, local paths outside the repository, names of the user's files) belong in untracked files (<code class="nb">CLAUDE.local.md</code>, <code class="nb">local.env</code>, <code class="nb">var/</code>), not in tracked ones.</li>
+<li>Machine-local settings go in <code class="nb">local.env</code>, secrets in <code class="nb">secrets/</code>, runtime data in <code class="nb">var/</code>. All three are gitignored.</li>
+<li>When you decide something, add it to <code class="nb">docs/decisions.md</code>. When you measure something the docs quote, update the number.</li>
+</ul>
+<h2 id="things-that-are-easy-to-get-wrong">Things that are easy to get wrong<a class="anchor" href="#things-that-are-easy-to-get-wrong" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Solr: <code>/solr/&lt;collection&gt;/select</code> is a dismax handler here. Use <code class="nb">/advanced</code> for Lucene syntax (<code class="nb">q=*:*</code>, <code class="nb">q=mbid:...</code>), and CSV output if you need <code class="nb">_version_</code> exactly (jq rounds 64-bit integers).</li>
+<li>The search container's command must stay in exec form and the web server needs <code class="nb">init: true</code>, or stops take minutes and Solr is killed (decision 11).</li>
+<li>Restoring search archives twice leaves about 100 GB of dead files, which is why <code class="nb">load-search</code> and <code class="nb">import-db</code> refuse to run on existing data. Replacing data is <code class="nb">./mb bootstrap --recreate</code> (decision 13).</li>
+<li>Podman re-owns an empty named volume to the next container user that mounts it; <code class="nb">load-search</code> repairs the archive volume's owner for that reason.</li>
+<li>beets has a built-in limit of four requests per second per process that no setting changes; throughput numbers in <code class="nb">docs/beets.md</code> depend on whether <code class="nb">beets/plugins/localbrainz.py</code> was loaded.</li>
+<li>MetaBrainz has announced Solr 10 for 15 December 2026; read <code class="nb">docs/operations.md#upgrade</code> before refreshing the data after that date.</li>
+</ul>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="beets-harness.html"><span class="mono">← Previous</span><strong>beets test harness</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#what-this-is">What this is</a></li><li><a class="h2" href="#commands">Commands</a></li><li><a class="h2" href="#rules">Rules</a></li><li><a class="h2" href="#things-that-are-easy-to-get-wrong">Things that are easy to get wrong</a></li></ul></aside>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

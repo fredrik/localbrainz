@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>localbrainz · localbrainz</title>
+<meta name="description" content="A local MusicBrainz mirror (database, web service and search) on rootless podman, so that beets can tag music without the public server&#x27;s one-request-per-second limit and its &quot;server busy&quot; refusals.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html" aria-current="page">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html" aria-current="page">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / README</div>
+      <h1>localbrainz</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/README.md">README.md</a></div>
+    </div>
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#use-it-with-beets">Use it with beets</a></li><li><a class="h2" href="#everyday">Everyday</a></li><li><a class="h2" href="#keeping-the-data-current">Keeping the data current</a></li><li><a class="h2" href="#set-up-from-scratch">Set up from scratch</a></li><li><a class="h2" href="#what-is-where">What is where</a></li><li><a class="h2" href="#documentation">Documentation</a></li></ul></details>
+    <article class="prose">
+<p>A local <a class="ext" href="https://musicbrainz.org">MusicBrainz</a> mirror (database, web service and search) on rootless podman, so that <a class="ext" href="https://beets.io">beets</a> can tag music without the public server's one-request-per-second limit and its "server busy" refusals.</p>
+<p>It is the official <a class="ext" href="https://github.com/metabrainz/musicbrainz-docker">musicbrainz-docker</a> stack, pinned as a git submodule and left untouched, plus the configuration and tooling needed to run it with podman on this machine. Everything goes through one script, <code class="nb">./mb</code>.</p>
+<p>Overview with the architecture diagram and measurements: <a class="ext" href="https://fredrik.github.io/localbrainz/">https://fredrik.github.io/localbrainz/</a> (generated from this repository by <code class="nb">tools/build-site</code>, sources in <code class="nb">site/</code>).</p>
+<h2 id="use-it-with-beets">Use it with beets<a class="anchor" href="#use-it-with-beets" aria-label="Link to this section">#</a></h2>
+<p>The mirror listens on <code class="nb">http://127.0.0.1:5000</code> (and <code class="nb">http://localhost:5000</code>). In <code class="nb">~/.config/beets/config.yaml</code>:</p>
+<div class="pre-wrap"><span class="lang">yaml</span><pre tabindex="0"><code>musicbrainz:
+  host: 127.0.0.1:5000
+  https: no
+  ratelimit: 100      <span class="c"># without this beets still waits 1 s between requests</span></code></pre></div>
+<p>If you have a <code class="nb">plugins:</code> line, it must include <code class="nb">musicbrainz</code>. That is all; <a href="../docs/beets.html">docs/beets.md</a> has the details, the test results, and an optional plugin that lifts beets' own remaining limit of four requests per second.</p>
+<h2 id="everyday">Everyday<a class="anchor" href="#everyday" aria-label="Link to this section">#</a></h2>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>./mb status     <span class="c"># what is running, how fresh the data is</span>
+./mb up         <span class="c"># start (also applies configuration changes)</span>
+./mb stop       <span class="c"># stop</span>
+./mb smoke      <span class="c"># send the requests beets sends and check the answers</span>
+./mb help       <span class="c"># everything else</span></code></pre></div>
+<p>The stack does not start by itself. <code class="nb">./mb service install</code> sets that up (systemd user unit, at login); see <a href="../docs/operations.html#start-automatically">docs/operations.md</a>.</p>
+<h2 id="keeping-the-data-current">Keeping the data current<a class="anchor" href="#keeping-the-data-current" aria-label="Link to this section">#</a></h2>
+<p>The mirror holds MusicBrainz as of the dump it was loaded from (<code class="nb">./mb status</code> shows the date). Two ways to move it forward:</p>
+<ul>
+<li><strong>Replication</strong> (hourly, automatic) needs a free MetaBrainz access token that only you can create. Three commands once you have it: <a href="../docs/operations.html#replication">docs/operations.md</a>.</li>
+<li><strong>Refresh</strong> from the newest dump, no token needed: <code class="nb">./mb bootstrap --recreate</code> (about 77 GB of downloads, an hour or so).</li>
+</ul>
+<p>MetaBrainz asks everyone who downloads its data to say whether the use is commercial, and to sign up either way; <code class="nb">./mb fetch</code> prints that notice but does not answer for you. See <a href="../docs/decisions.html">decision 6</a>.</p>
+<h2 id="set-up-from-scratch">Set up from scratch<a class="anchor" href="#set-up-from-scratch" aria-label="Link to this section">#</a></h2>
+<p>Needs podman, podman-compose, curl, jq, about 280 GB of disk during setup (200 GB afterwards) and 8 GB of free memory.</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>git clone --recurse-submodules https://github.com/fredrik/localbrainz &amp;&amp; cd localbrainz
+./mb bootstrap          <span class="c"># build, download, import, restore indexes, start, test</span>
+./mb prune-dumps        <span class="c"># afterwards: delete the 77 GB of downloads</span></code></pre></div>
+<p>On this machine that took about 70 minutes, most of it download. What each step does, and how to run them one at a time, is in <code class="nb">./mb help</code>.</p>
+<h2 id="what-is-where">What is where<a class="anchor" href="#what-is-where" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<thead>
+<tr>
+<th>Path</th>
+<th>What</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">mb</code></td>
+<td>The command-line entry point</td>
+</tr>
+<tr>
+<td><code class="nb">conf/</code></td>
+<td>Default settings (<code class="nb">defaults.env</code>), replication schedule, podman registry configuration</td>
+</tr>
+<tr>
+<td><code class="nb">compose/</code></td>
+<td>Compose overrides layered on upstream's <code class="nb">docker-compose.yml</code></td>
+</tr>
+<tr>
+<td><code class="nb">container/</code></td>
+<td>Scripts that run inside containers</td>
+</tr>
+<tr>
+<td><code class="nb">musicbrainz-docker/</code></td>
+<td>Upstream, pinned (git submodule, never edited)</td>
+</tr>
+<tr>
+<td><code class="nb">beets/</code></td>
+<td>beets in a throwaway container: test harness, optional plugin</td>
+</tr>
+<tr>
+<td><code class="nb">tools/</code></td>
+<td>Load test, live-indexing test</td>
+</tr>
+<tr>
+<td><code class="nb">systemd/</code></td>
+<td>User unit template</td>
+</tr>
+<tr>
+<td><code class="nb">docs/</code></td>
+<td>See below</td>
+</tr>
+<tr>
+<td><code class="nb">local.env</code>, <code class="nb">secrets/</code>, <code class="nb">var/</code></td>
+<td>Untracked: your overrides, the replication token, test data and logs</td>
+</tr>
+</tbody>
+</table></div>
+<p>The data itself lives in four podman volumes (<code class="nb">localbrainz_*</code>), not in this directory.</p>
+<h2 id="documentation">Documentation<a class="anchor" href="#documentation" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><a href="../docs/operations.html">docs/operations.md</a>: running it: replication, search indexes, refresh, LAN access, upgrades, removal, troubleshooting</li>
+<li><a href="../docs/beets.html">docs/beets.md</a>: beets configuration, what was tested and how it went</li>
+<li><a href="../docs/architecture.html">docs/architecture.md</a>: the parts and how data flows</li>
+<li><a href="../docs/decisions.html">docs/decisions.md</a>: what was decided and why</li>
+<li><a href="../docs/podman.html">docs/podman.md</a>: how this differs from upstream's Docker instructions</li>
+<li><a href="../docs/setup-log.html">docs/setup-log.md</a>: what the first setup on this machine actually did, with timings</li>
+<li><a href="../docs/beets-harness.html">beets/README.md</a>: the test harness</li>
+</ul>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="../index.html"><span class="mono">← Back</span><strong>Overview</strong></a><a class="next" href="operations.html"><span class="mono">Next →</span><strong>Operations</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#use-it-with-beets">Use it with beets</a></li><li><a class="h2" href="#everyday">Everyday</a></li><li><a class="h2" href="#keeping-the-data-current">Keeping the data current</a></li><li><a class="h2" href="#set-up-from-scratch">Set up from scratch</a></li><li><a class="h2" href="#what-is-where">What is where</a></li><li><a class="h2" href="#documentation">Documentation</a></li></ul></aside>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

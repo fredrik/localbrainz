@@ -1,0 +1,1171 @@
+#!/usr/bin/env python3
+"""Regenerate site/ (overview and documentation pages) from the Markdown sources.
+
+    tools/build-site [--no-status]
+
+Needs python3 and podman (Markdown is converted by pandoc in a container).
+Every number the overview shows is kept in site/data.js; see its header.
+Layout lives in this file and in tools/site/site.css and site.js.
+"""
+import sys
+sys.dont_write_bytecode = True
+import html, json, re, shutil, subprocess
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SITE = ROOT / "site"
+SRC = ROOT / "tools" / "site"
+DATA = SITE / "data.js"
+PANDOC = "docker.io/pandoc/core:3.14.0.0"
+REPO = "https://github.com/fredrik/localbrainz"
+FONTS = ["fraunces.woff2", "fraunces-italic.woff2", "inter.woff2", "jetbrains-mono.woff2"]
+WARN = []
+esc = html.escape
+
+
+def die(msg):
+    sys.exit(f"build-site: error: {msg}")
+
+
+def warn(msg):
+    WARN.append(msg)
+    print(f"build-site: warning: {msg}", file=sys.stderr)
+
+
+# ----------------------------------------------------------------------------
+# formatting
+# ----------------------------------------------------------------------------
+NB = " "
+MONTHS = "January February March April May June July August September October November December".split()
+
+
+def num(n):
+    return f"{int(round(n)):,}".replace(",", NB)
+
+
+def ms(s):
+    return f"{round(s * 1000)}{NB}ms"
+
+
+def secs(s):
+    return f"{s:.2f}{NB}s" if s < 10 else f"{s:.1f}{NB}s"
+
+
+def dur(s):
+    s = int(round(s))
+    h, m, x = s // 3600, s % 3600 // 60, s % 60
+    if h:
+        return f"{h}{NB}h {m:02d}{NB}min"
+    if m:
+        return f"{m}{NB}min {x:02d}{NB}s"
+    return f"{x}{NB}s"
+
+
+def pct(a, b):
+    return f"{a / b * 100:.1f}%" if b else "0%"
+
+
+def date_long(iso):  # 2026-12-03 -> 3 December 2026
+    y, m, d = (int(x) for x in iso[:10].split("-"))
+    return f"{d}{NB}{MONTHS[m - 1]} {y}"
+
+
+def md_inline(s):
+    s = esc(s, quote=False)
+    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    return re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", s)
+
+
+# ----------------------------------------------------------------------------
+# figures: site/data.js
+# ----------------------------------------------------------------------------
+FIG = {}       # key -> value
+SRCS = {}      # key -> comment (where the figure comes from)
+ORDER = []     # keys and ("#", section title) in file order
+
+
+def load_data():
+    if not DATA.exists():
+        return {}
+    text = "\n".join(l for l in DATA.read_text().splitlines() if not l.lstrip().startswith("//"))
+    try:
+        return json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError as e:
+        die(f"{DATA.relative_to(ROOT)} is not valid (JSON object with whole-line // comments): {e}")
+
+
+def section(title):
+    ORDER.append(("#", title))
+
+
+def put(key, value, source, kind="auto"):
+    """auto: value read from its source now (None = source unavailable, keep the stored value).
+    manual: the stored value wins; `value` only seeds a new file."""
+    old = OLD.get(key)
+    if kind == "manual":
+        value = old if key in OLD else value
+    elif value is None:
+        value = old
+        if key in OLD and old is not None:
+            STALE.add(source.split(" → ")[0])
+    FIG[key] = value
+    SRCS[key] = f"[{kind}] {source}"
+    ORDER.append(key)
+
+
+def save_data():
+    out = ["// localbrainz: every figure the overview page (index.html) shows, and where it comes from.",
+           "//",
+           "// tools/build-site reads this file, refreshes what it can and bakes the values into the",
+           "// HTML; the pages themselves do not load it.",
+           "//   [auto]    read from the named source on every build. If the source is missing (var/ is",
+           "//             not in git, the mirror may be stopped) the value below is kept.",
+           "//   [manual]  quoted by hand from the named document. Edit the value here, then rebuild.",
+           "//   [derived] computed from other figures in this file.",
+           "// Format: one JSON object; whole-line // comments are the only extension.",
+           "window.LOCALBRAINZ_FIGURES = {"]
+    keys = [k for k in ORDER if isinstance(k, str)]
+    for k in ORDER:
+        if isinstance(k, tuple):
+            out += ["", f"  // ── {k[1]} " + "─" * max(4, 70 - len(k[1]))]
+            continue
+        out.append(f"  // {SRCS[k]}")
+        out.append(f"  {json.dumps(k)}: {json.dumps(FIG[k], ensure_ascii=False)}{',' if k != keys[-1] else ''}")
+    out.append("};")
+    text = "\n".join(out) + "\n"
+    if not DATA.exists() or DATA.read_text() != text:
+        DATA.write_text(text)
+
+
+def md_tables(path):
+    """{heading: [[cell, ...], ...]} for the pipe tables of a Markdown file (header row first)."""
+    out, head = {}, ""
+    for line in (ROOT / path).read_text().splitlines():
+        if line.startswith("#"):
+            head = line.lstrip("#").strip()
+        elif line.startswith("|"):
+            cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip()[1:-1])]
+            if not all(re.fullmatch(r":?-+:?", c) for c in cells):
+                out.setdefault(head, []).append(cells)
+    return out
+
+
+def dig(obj, path):
+    for p in path.split("."):
+        obj = obj.get(p) if isinstance(obj, dict) else None
+    return obj
+
+
+def read_status(skip):
+    if skip:
+        return None
+    try:
+        r = subprocess.run([str(ROOT / "mb"), "status"], capture_output=True, text=True, timeout=120)
+    except Exception as e:
+        warn(f"./mb status did not run ({e}); keeping stored figures")
+        return None
+    t = r.stdout
+    m = re.search(r"data as of\s+(\S+ \S+ UTC) \(replication packet (\d+)", t)
+    docs = {a: int(b) for a, b in re.findall(r"^\s+(\S+)\s+(\d+) documents$", t, re.M)}
+    if r.returncode or not m or not docs:
+        warn("./mb status gave no usable answer (stack stopped?); keeping stored figures")
+        return None
+    q = re.search(r"(\d+) pending, (\d+) failing", t)
+    return {"data_as_of": m[1], "packet": int(m[2]),
+            "schema": int(re.search(r"schema\s+(\d+)", t)[1]),
+            "db_size": re.search(r"size\s+(.+)", t)[1].strip(),
+            "pending": int(q[1]) if q else None, "failing": int(q[2]) if q else None,
+            "token": "present" if re.search(r"token\s+present", t) else "none", "search": docs}
+
+
+RUN_FIELDS = """started jobs dataset variant mode beets_version
+summary.attempted summary.tracks summary.imported summary.skipped summary.errored
+summary.with_ground_truth.attempted summary.with_ground_truth.same_release
+summary.with_ground_truth.same_release_group summary.with_ground_truth.different_release_group
+summary.with_ground_truth.skipped summary.with_ground_truth.errored
+summary.with_ground_truth.recordings_same summary.with_ground_truth.recordings_compared
+summary.without_ground_truth.attempted summary.without_ground_truth.imported
+summary.resolved_by_id_lookup_alone
+timing.wall_seconds timing.albums_per_minute timing.lookup_seconds.median timing.lookup_seconds.total
+timing.requests_per_album http.requests http.failures http.not_found http.retried
+http.latency.median http.latency.p95 http.latency.total http.rate_limit_wait_seconds""".split()
+
+CMP_FIELDS = """albums_in_both agreeing comparable counts.same_release counts.both_skipped
+counts.same_release_group candidate_lists.identical
+a.wall_seconds a.albums_per_minute a.lookup_median a.request_median a.request_p95 a.http_requests a.jobs
+b.wall_seconds b.albums_per_minute b.lookup_median b.request_median b.request_p95 b.http_requests b.started""".split()
+
+
+def collect_figures(no_status):
+    # --- the mirror -------------------------------------------------------
+    section("The mirror, as ./mb status reported it")
+    st = read_status(no_status) or {}
+    src = "./mb status → "
+    changed = any(st.get(k) != OLD.get("status." + k) for k in st)
+    put("status.read_on", TODAY if st and changed else None, "date ./mb status last gave different figures")
+    put("status.data_as_of", st.get("data_as_of"), src + 'database, "data as of"')
+    put("status.packet", st.get("packet"), src + "database, replication packet")
+    put("status.schema", st.get("schema"), src + "database, schema")
+    put("status.db_size", st.get("db_size"), src + "database, size")
+    put("status.pending", st.get("pending"), src + "index queue, pending")
+    put("status.failing", st.get("failing"), src + "index queue, failing")
+    put("status.token", st.get("token"), src + "replication, token (none or present)")
+    put("status.search", st.get("search"), src + "search: documents per Solr collection")
+
+    # --- docs/setup-log.md ----------------------------------------------------
+    section("First setup: tables of docs/setup-log.md")
+    try:
+        t = md_tables("docs/setup-log.md")
+    except OSError:
+        t = {}
+    two = lambda rows: {r[0]: r[1] for r in rows[1:]} if rows else None
+    put("setup.versions", two(t.get("Versions")), "docs/setup-log.md → Versions")
+    put("setup.data", two(t.get("Data")), "docs/setup-log.md → Data")
+    put("setup.timeline", (t.get("Timeline") or [None])[1:] or None, "docs/setup-log.md → Timeline (time, step, duration)")
+    put("setup.load", (t.get("Load") or [None])[1:] or None,
+        "docs/setup-log.md → Load (request, concurrency, requests/s, median, p95)")
+
+    # --- configuration ----------------------------------------------------------
+    section("Configuration: conf/defaults.env")
+    env = dict(re.findall(r"^([A-Z_]+)=(.*)$", (ROOT / "conf/defaults.env").read_text(), re.M)) \
+        if (ROOT / "conf/defaults.env").exists() else {}
+    put("conf.server_processes", int(env["MUSICBRAINZ_SERVER_PROCESSES"]) if env else None,
+        "conf/defaults.env → MUSICBRAINZ_SERVER_PROCESSES")
+    put("conf.port", int(env["MUSICBRAINZ_WEB_SERVER_PORT"]) if env else None,
+        "conf/defaults.env → MUSICBRAINZ_WEB_SERVER_PORT")
+    put("conf.solr_heap", env.get("SOLR_HEAP"), "conf/defaults.env → SOLR_HEAP")
+
+    # --- quoted from prose ---------------------------------------------------------
+    section("Quoted by hand from the documentation")
+    M = lambda k, v, s: put(k, v, s, "manual")
+    M("ops.idle_gb", 7.5, 'docs/operations.md, Everyday use: "Idle, the stack holds about 7.5 GB of memory"')
+    M("ops.idle_solr_gb", 3.8, "docs/operations.md, Everyday use: Solr")
+    M("ops.idle_postgres_gb", 2.3, "docs/operations.md, Everyday use: PostgreSQL")
+    M("ops.idle_server_gb", 1.1, "docs/operations.md, Everyday use: the server")
+    M("ops.ready_s", 10, 'docs/operations.md, Everyday use: "answer within about 10 seconds"')
+    M("ops.stop_s", 2, 'docs/operations.md, Everyday use: "./mb stop ... (under 2 seconds, clean)"')
+    M("ops.disk_db_gb", 87, "docs/operations.md, Disk space: database")
+    M("ops.disk_search_gb", 106, "docs/operations.md, Disk space: search indexes")
+    M("ops.downloads_gb", 77, "docs/operations.md, Refresh from a new dump / Disk space: downloads")
+    M("ops.poll_s", 5, 'docs/operations.md, Search indexes: "polls it every five seconds"')
+    M("ops.searchable_s", 10, 'docs/operations.md, Search indexes: "searchable within ten seconds"')
+    M("ops.solr10_date", "2026-12-15", "docs/operations.md, Upgrade: Solr 10 and SIR 6 announced for this date")
+    M("readme.setup_min", 70, 'README.md, Set up from scratch: "about 70 minutes"')
+    M("readme.disk_setup_gb", 280, "README.md, Set up from scratch: disk during setup")
+    M("readme.disk_after_gb", 200, "README.md, Set up from scratch: disk afterwards")
+    M("readme.memory_gb", 8, "README.md, Set up from scratch: free memory")
+    M("public.rps", 1, "README.md: the public server's one-request-per-second limit")
+    M("beets.ceiling_rps", 4, "beets/README.md, Rate limiting: beets' built-in limit per process")
+    M("beets.spacing_s", 0.25, "beets/README.md, Rate limiting: RateLimitAdapter(rate_limit=0.25)")
+    M("beets.per_search_album", 6, "beets/README.md: one search plus one lookup per result (search_limit 5)")
+
+    # --- beets runs -----------------------------------------------------------------
+    for role, seed, what in (("search", "mirror-noids-full", "whole library, identifiers stripped: beets has to search"),
+                             ("lookup", "mirror-ids-full", "whole library, MBIDs in the tags: beets looks releases up"),
+                             ("sample", "mirror-sample-noids", "full workflow on complete albums: copy and write tags"),
+                             ("fresh", None, "fresh, untagged downloads: not run yet")):
+        section(f"beets run '{role}': {what}")
+        p = f"beets.{role}."
+        M(p + "run", seed, "name of the run directory under var/beets/runs/ (null: no such run yet). "
+          "The figures below are read from its report.json; without one, fill them in by hand")
+        run = FIG[p + "run"]
+        rel = f"var/beets/runs/{run}/report.json"
+        rep = None
+        if run and (ROOT / rel).exists():
+            rep = json.loads((ROOT / rel).read_text())
+        elif run:
+            warn(f"{rel} not found; keeping stored figures for the '{role}' run")
+        for f in RUN_FIELDS:
+            put(p + f, dig(rep, f) if rep else None, f"{rel if run else 'report.json'} → {f}")
+        eps = (dig(rep, "http.endpoints") or []) if rep else []
+        look = max((e for e in eps if "/release/<mbid>" in e["endpoint"]), key=lambda e: e["count"], default=None)
+        srch = max((e for e in eps if "query=" in e["endpoint"]), key=lambda e: e["count"], default=None)
+        for name, e in (("lookup", look), ("search", srch)):
+            for f in ("count", "median", "p95"):
+                put(f"{p}endpoint.{name}.{f}", e[f] if e else None,
+                    f"{rel if run else 'report.json'} → http.endpoints, the release {name} request with most calls: {f}")
+
+    section("beets: the same albums against the mirror (a) and musicbrainz.org (b)")
+    M("compare.file", "var/beets/runs/mirror-noids-20/compare-public-noids-12.json",
+      "written by `beets/harness compare`; figures below are read from it")
+    cf = ROOT / FIG["compare.file"]
+    cmp_ = json.loads(cf.read_text()) if cf.exists() else None
+    if not cmp_:
+        warn(f"{FIG['compare.file']} not found; keeping stored figures")
+    for f in CMP_FIELDS:
+        put("compare." + f, dig(cmp_, f) if cmp_ else None, f"compare JSON → {f}")
+    for i, name in enumerate(("lookup", "search")):
+        for side in "ab":
+            v = cmp_["endpoints"][i][side + "_median"] if cmp_ and len(cmp_["endpoints"]) > i else None
+            put(f"compare.endpoint.{name}.{side}_median", v, f"compare JSON → endpoints[{i}].{side}_median")
+
+    # --- derived ------------------------------------------------------------------------
+    section("Derived")
+    D = lambda k, v, s: put(k, v, s, "derived")
+    g = FIG.get
+    if g("beets.search.http.requests"):
+        D("derived.public_seconds", g("beets.search.http.requests") / g("public.rps"),
+          "beets.search.http.requests / public.rps: the least time the same requests take at the public limit")
+        D("derived.search_other_seconds", round(g("beets.search.timing.lookup_seconds.total")
+          - g("beets.search.http.latency.total") - g("beets.search.http.rate_limit_wait_seconds"), 2),
+          "beets.search: timing.lookup_seconds.total - http.latency.total - http.rate_limit_wait_seconds")
+    if g("status.search"):
+        D("derived.search_documents", sum(g("status.search").values()), "sum of status.search")
+    D("derived.measured_on", (g("beets.search.started") or g("status.read_on") or "")[:10],
+      "date of beets.search.started: the day this installation was measured")
+    missing = [k for k in FIG if FIG[k] is None and not k.startswith("beets.fresh.")]
+    if missing:
+        die("no value for: " + ", ".join(missing) + f" (source unreadable and nothing stored in {DATA.relative_to(ROOT)})")
+
+
+def F(key, fmt=num):
+    """A figure as HTML, carrying its source as a tooltip."""
+    v = FIG[key]
+    return f'<span class="fig" title="{esc(key + ": " + SRCS[key])}">{fmt(v) if fmt else esc(str(v))}</span>'
+
+
+# ----------------------------------------------------------------------------
+# Markdown pages
+# ----------------------------------------------------------------------------
+LABELS = {"readme": "README", "operations": "Operations", "beets": "beets", "architecture": "Architecture",
+          "decisions": "Decisions", "podman": "Podman", "setup-log": "Setup log",
+          "beets-harness": "beets test harness", "claude": "For coding agents"}
+FIXED = {"README.md": "readme", "CLAUDE.md": "claude", "beets/README.md": "beets-harness"}
+BLURB = {"readme": "What this is, how to use it with beets, how to set it up from scratch",
+         "claude": "Rules and pitfalls for coding agents working in the repository"}
+
+
+def discover():
+    readme = (ROOT / "README.md").read_text()
+    listed = re.findall(r"^- \[([^\]]+\.md)\]\([^)]+\):\s*(.+?)(?=^- |\Z)", readme.split("## Documentation")[-1], re.M | re.S)
+    blurbs = {p: " ".join(b.split()) for p, b in listed}
+    srcs = {f"docs/{p.name}": p.stem for p in sorted((ROOT / "docs").glob("*.md"))}
+    for s in set(srcs.values()) & set(FIXED.values()):
+        die(f"docs/{s}.md collides with a reserved page name")
+    order = ["README.md"] + [p for p, _ in listed if p in srcs] + sorted(set(srcs) - set(blurbs))
+    order += [p for p in ("beets/README.md", "CLAUDE.md") if (ROOT / p).exists()]
+    pages = []
+    for p in dict.fromkeys(order):
+        slug = FIXED.get(p) or srcs[p]
+        pages.append({"src": p, "slug": slug, "out": f"docs/{slug}.html",
+                      "blurb": BLURB.get(slug) or blurbs.get(p, "")})
+    pending = [{"src": p, "blurb": b} for p, b in blurbs.items() if p not in srcs and p not in FIXED]
+    return pages, pending
+
+
+def pandoc(md):
+    r = subprocess.run(["podman", "run", "--rm", "-i", "--network", "none", PANDOC, "-f", "gfm", "-t", "html5",
+                        "--wrap=none", "--syntax-highlighting=none"], input=md, capture_output=True, text=True)
+    if r.returncode:
+        die(f"pandoc failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def strip_tags(s):
+    return html.unescape(re.sub(r"<[^>]+>", "", s)).strip()
+
+
+def rewrite_links(body, page, by_src, depth):
+    """Links between Markdown files become links between pages; depth 1 = page in site/docs/."""
+    base = Path(page["src"]).parent
+    up = "../" * depth
+
+    def fix(m):
+        href = html.unescape(m[1])
+        if re.match(r"[a-z][a-z0-9+.-]*:", href):
+            return f'<a class="ext" href="{m[1]}"'
+        if href.startswith("#"):
+            return m[0]
+        path, _, frag = href.partition("#")
+        target = (base / path).as_posix() if str(base) != "." else path
+        target = re.sub(r"[^/]+/\.\./", "", target)
+        frag = "#" + frag if frag else ""
+        if target in by_src:
+            return f'<a href="{up}{by_src[target]["out"]}{frag}"'
+        if (ROOT / target).exists():
+            kind = "tree" if (ROOT / target).is_dir() else "blob"
+            return f'<a class="ext" href="{REPO}/{kind}/main/{target}{frag}"'
+        warn(f"{page['src']}: link to {target}, which does not exist; shown as pending")
+        return f'<a class="pending" data-pending="{esc(target)}"'
+
+    body = re.sub(r'<a href="([^"]*)"', fix, body)
+    return re.sub(r'<a class="pending" data-pending="([^"]*)">(.*?)</a>',
+                  r'<span class="pending" title="\1 has not been written yet">\2</span>', body, flags=re.S)
+
+
+def comment_dim(code, lang):
+    if lang in ("bash", "sh", "yaml", "console", "shell"):
+        code = re.sub(r"(^|\s)(#(?!!).*)$", r'\1<span class="c">\2</span>', code, flags=re.M)
+    return code
+
+
+def render_page(page, by_src):
+    body = pandoc((ROOT / page["src"]).read_text())
+    m = re.search(r"<h1[^>]*>(.*?)</h1>\s*", body, re.S)
+    if not m:
+        die(f"{page['src']} has no top-level heading")
+    page["title_html"], page["title"] = m[1], strip_tags(m[1])
+    body = body[:m.start()] + body[m.end():]
+    body = rewrite_links(body, page, by_src, 1)
+
+    # code blocks: language label, dimmed comments; keep them out of the inline-code pass
+    blocks = []
+
+    def pre(m):
+        lang, code = m[1] or "", comment_dim(m[2], m[1] or "")
+        label = f'<span class="lang">{esc(lang)}</span>' if lang else ""
+        blocks.append(f'<div class="pre-wrap">{label}<pre tabindex="0"><code>{code}</code></pre></div>')
+        return f"\x00{len(blocks) - 1}\x00"
+
+    body = re.sub(r'<pre(?: class="([^"]*)")?><code>(.*?)</code></pre>', pre, body, flags=re.S)
+    body = re.sub(r"<code>([^<]{1,28})</code>", r'<code class="nb">\1</code>', body)
+
+    # tables scroll inside their own box; empty header rows go
+    def table(m):
+        t = m[0]
+        cols = len(re.findall(r"<th\b", t.split("</thead>")[0])) if "<thead>" in t else 0
+        if "<thead>" in t and not strip_tags(t.split("</thead>")[0]):
+            t = re.sub(r"<thead>.*?</thead>\s*", "", t, flags=re.S)
+        cls = "wide" if cols >= 6 or len(strip_tags(t)) > 2600 else f"w{cols}" if cols >= 3 else ""
+        t = t.replace("<table>", f'<table class="{cls}">' if cls else "<table>", 1)
+        t = re.sub(r'<(t[dh]) style="text-align: right;">', r'<\1 class="num">', t)
+        return f'<div class="table-wrap" tabindex="0" role="region" aria-label="Table">{t}</div>'
+
+    body = re.sub(r"<table>.*?</table>", table, body, flags=re.S)
+
+    # headings: anchors, table of contents
+    toc = []
+
+    def head(m):
+        lvl, hid, inner = m[1], m[2], m[3]
+        if lvl in "23":
+            toc.append((lvl, hid, strip_tags(inner)))
+        if lvl == "2":
+            inner = re.sub(r"^(\d+)\.\s+", r'<span class="hnum">\1</span> ', inner)
+        return (f'<h{lvl} id="{hid}">{inner}<a class="anchor" href="#{hid}" '
+                f'aria-label="Link to this section">#</a></h{lvl}>')
+
+    body = re.sub(r'<h([2-4]) id="([^"]+)">(.*?)</h\1>', head, body, flags=re.S)
+    page["body"] = re.sub(r"\x00(\d+)\x00", lambda m: blocks[int(m[1])], body)
+    page["toc"] = toc
+    return page
+
+
+FAVICON = ("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+           "%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E"
+           "%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E"
+           "%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E"
+           "%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E")
+
+
+def shell(title, desc, up, body, cls=""):
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<meta name="description" content="{esc(desc)}">
+<link rel="icon" href="{FAVICON}">
+<link rel="stylesheet" href="{up}assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="{cls}">
+<a class="skip" href="#main">Skip to content</a>
+{body}
+<div id="tip" role="status"></div>
+<script src="{up}assets/site.js"></script>
+</body>
+</html>
+"""
+
+
+def footer(up):
+    fo = f' · figures: one installation, {date_long(FIG["derived.measured_on"])}' if FIG.get("derived.measured_on") else ""
+    return f"""<footer>
+  <div class="mono">localbrainz{fo}<br>Source and documentation: <a href="{REPO}">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="{up}fonts/README">SIL OFL</a>)</div>
+</footer>"""
+
+
+def doc_html(page, pages, pending):
+    def navlist():
+        items = "".join(
+            f'<li><a href="{p["slug"]}.html"{" aria-current=\"page\"" if p is page else ""}>{esc(LABELS.get(p["slug"], p["title"]))}</a></li>'
+            for p in pages)
+        items += "".join(f'<li><span class="soon">{esc(Path(p["src"]).stem)}<small>soon</small></span></li>' for p in pending)
+        return f'<ul class="navlist"><li><a href="../index.html">Overview</a></li>{items}</ul>'
+
+    toc = "".join(f'<li><a class="h{l}" href="#{i}">{esc(t)}</a></li>' for l, i, t in page["toc"])
+    i = pages.index(page)
+    prev = pages[i - 1] if i else None
+    nxt = pages[i + 1] if i + 1 < len(pages) else None
+    pager = ""
+    if prev:
+        pager += f'<a class="prev" href="{prev["slug"]}.html"><span class="mono">← Previous</span><strong>{esc(LABELS.get(prev["slug"], prev["title"]))}</strong></a>'
+    else:
+        pager += '<a class="prev" href="../index.html"><span class="mono">← Back</span><strong>Overview</strong></a>'
+    if nxt:
+        pager += f'<a class="next" href="{nxt["slug"]}.html"><span class="mono">Next →</span><strong>{esc(LABELS.get(nxt["slug"], nxt["title"]))}</strong></a>'
+    long_ = len(page["toc"]) >= 3
+    body = f"""<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="{REPO}">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages">{navlist()}</nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span>{navlist()}</nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / {esc(LABELS.get(page["slug"], page["title"]))}</div>
+      <h1>{page["title_html"]}</h1>
+      <div class="src">Rendered from <a href="{REPO}/blob/main/{page["src"]}">{esc(page["src"])}</a></div>
+    </div>
+    {f'<details class="toc-inline"><summary class="mono">On this page</summary><ul>{toc}</ul></details>' if long_ else ""}
+    <article class="prose">
+{page["body"]}
+    </article>
+    <nav class="pager" aria-label="More documentation">{pager}</nav>
+    <div class="docfoot">{footer("../")}</div>
+  </main>
+  {f'<aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul>{toc}</ul></aside>' if long_ else "<div></div>"}
+</div>"""
+    desc = strip_tags(re.search(r"<p>(.*?)</p>", page["body"], re.S)[1])[:200] if "<p>" in page["body"] else page["title"]
+    return shell(f'{page["title"]} · localbrainz', " ".join(desc.split()), "../", body, "docpage")
+
+
+# ----------------------------------------------------------------------------
+# overview: pieces
+# ----------------------------------------------------------------------------
+def ver(label, default=""):
+    v = (FIG.get("setup.versions") or {}).get(label, "")
+    m = re.search(r"\d[\w.\-]*", v.replace("`", ""))
+    return m[0] if m else default
+
+
+def wall_svg():
+    """Hero backdrop: one dot per 10 000 documents in the search indexes."""
+    s = dict(FIG["status.search"])
+    groups = [("#3a352d", sum(v for k, v in s.items() if k not in ("recording", "release", "release-group", "artist"))),
+              ("#ff5e3a", s.get("artist", 0)), ("#ffd58a", s.get("release-group", 0) + s.get("release", 0)),
+              ("#f6a623", s.get("recording", 0))]
+    rows, c = 104, 12
+    total = sum(round(v / 10000) for _, v in groups)
+    cols = -(-total // rows)
+    defs, rects, a = "", "", 0
+    for i, (color, v) in enumerate(groups):
+        defs += f'<pattern id="w{i}" width="{c}" height="{c}" patternUnits="userSpaceOnUse"><circle cx="6" cy="6" r="2.4" fill="{color}"/></pattern>'
+        b = a + round(v / 10000)
+        c0, r0 = divmod(a, rows)
+        c1, r1 = divmod(b, rows)
+        parts = []
+        if c0 == c1:
+            parts.append((c0, r0, 1, r1 - r0))
+        else:
+            if r0:
+                parts.append((c0, r0, 1, rows - r0))
+                c0 += 1
+            if c1 > c0:
+                parts.append((c0, 0, c1 - c0, rows))
+            if r1:
+                parts.append((c1, 0, 1, r1))
+        rects += "".join(f'<rect x="{x * c}" y="{y * c}" width="{w * c}" height="{h * c}" fill="url(#w{i})"/>' for x, y, w, h in parts)
+        a = b
+    return (f'<svg viewBox="0 0 {cols * c} {rows * c}" preserveAspectRatio="xMidYMid slice"><defs>{defs}</defs>'
+            f'<g opacity=".8">{rects}</g></svg>')
+
+
+def diagram():
+    v = FIG.get
+    nodes = [  # id, x, y, w, h, class, key, title, title class, subs, paths
+        ("beets", 16, 196, 160, 84, "ext", "client", ["beets"], "t", ["any MusicBrainz client"], "lookup search"),
+        ("metabrainz", 16, 300, 160, 84, "ext", "source", ["metabrainz.org"], "tm", ["replication packets"], "fresh"),
+        ("musicbrainz", 312, 206, 182, 168, "", "musicbrainz", ["MusicBrainz", "Server"], "t",
+         ["web service /ws/2", f"{v('conf.server_processes')} worker processes", "replication cron job"], "lookup search fresh"),
+        ("db", 566, 92, 170, 92, "", "db", [f"PostgreSQL {ver('PostgreSQL')}"], "t", [f"the database · {v('status.db_size')}"], "lookup fresh load"),
+        ("valkey", 566, 244, 170, 92, "", "valkey", [f"Valkey {ver('Valkey')}"], "t", ["entity cache, sessions"], "lookup"),
+        ("search", 566, 396, 170, 92, "", "search", [f"Solr {ver('Solr')}"], "t", [f"search indexes · {v('ops.disk_search_gb')} GB"], "search fresh load"),
+        ("indexer", 790, 244, 128, 92, "", "indexer", ["SIR"], "t", ["follows the queue"], "fresh"),
+        ("data", 1000, 248, 168, 84, "ext", "source", ["data.metabrainz.org"], "tm", ["dumps, index archives"], "load"),
+    ]
+    vols = [("pgdata", 566, 6, "load"), ("dbdump", 800, 6, "load"), ("solrdata", 566, 538, "load"), ("solrdump", 800, 538, "load")]
+    o = ['<rect class="podbox" x="286" y="62" width="654" height="456" rx="22"/>',
+         '<text class="podlab" x="306" y="90">pod_localbrainz</text>',
+         '<text class="lab" x="306" y="108">rootless podman · one published port</text>']
+
+    def edge(d, cls, tip=None):
+        o.append(f'<path class="edge {cls}" d="{d}"/>')
+        if tip:
+            x, y, dr = tip
+            pts = {"r": f"{x},{y} {x - 9},{y - 5} {x - 9},{y + 5}", "l": f"{x},{y} {x + 9},{y - 5} {x + 9},{y + 5}",
+                   "d": f"{x},{y} {x - 5},{y - 9} {x + 5},{y - 9}", "u": f"{x},{y} {x - 5},{y + 9} {x + 5},{y + 9}"}[dr]
+            o.append(f'<polygon class="arr {cls}" points="{pts}"/>')
+
+    def lab(x, y, text, cls, anchor="start"):
+        o.append(f'<text class="lab {cls}" x="{x}" y="{y}" text-anchor="{anchor}">{esc(text)}</text>')
+
+    port = v("conf.port")
+    edge("M176,238 H303", "p-both", (312, 238, "r"))
+    lab(231, 226, f"127.0.0.1:{port}", "on-lookup on-search", "middle")
+    o.append('<circle cx="286" cy="238" r="4.5" fill="#0c0a08" stroke="#ffd58a" stroke-width="1.5"/>')
+    edge("M176,342 H303", "p-fresh", (312, 342, "r"))
+    lab(231, 330, "hourly · token", "on-fresh", "middle")
+    edge("M494,262 H534 V150 H557", "p-lookup", (566, 150, "r"))
+    lab(542, 216, "lookup by MBID", "on-lookup")
+    edge("M494,246 H518 V134 H557", "p-fresh", (566, 134, "r"))
+    lab(510, 170, "apply packets", "on-fresh", "end")
+    edge("M503,290 H557", "p-lookup", (566, 290, "r"))
+    o.append('<polygon class="arr p-lookup" points="494,290 503,285 503,295"/>')
+    lab(530, 281, "cache", "on-lookup", "middle")
+    edge("M494,318 H534 V443 H557", "p-search", (566, 443, "r"))
+    lab(542, 372, "search query", "on-search")
+    edge("M736,150 H854 V235", "p-fresh", (854, 244, "d"))
+    lab(748, 141, "sir.pending_data", "on-fresh")
+    edge("M854,336 V443 H745", "p-fresh", (736, 443, "l"))
+    lab(748, 434, "index updates", "on-fresh")
+    edge("M628,42 V92", "p-mount")
+    edge("M628,488 V538", "p-mount")
+    edge("M800,24 H714 V83", "p-load", (714, 92, "d"))
+    lab(722, 54, "import-db", "on-load")
+    edge("M800,556 H714 V497", "p-load", (714, 488, "u"))
+    lab(722, 534, "load-search", "on-load")
+    edge("M1084,248 V24 H933", "p-load", (924, 24, "l"))
+    lab(1092, 140, "fetch", "on-load")
+    edge("M1084,332 V556 H933", "p-load", (924, 556, "l"))
+    lab(1092, 446, "fetch", "on-load")
+
+    for name, x, y, paths in vols:
+        on = " ".join("on-" + p for p in paths.split())
+        o.append(f'<g class="node vol {on}" data-node="{name}" tabindex="0" role="button" aria-label="Volume localbrainz_{name}: details">'
+                 f'<rect class="box" x="{x}" y="{y}" width="124" height="36" rx="18"/>'
+                 f'<path d="M{x + 16},{y + 13} v10 a6,2.6 0 0 0 12,0 v-10 a6,2.6 0 0 0 -12,0 a6,2.6 0 0 0 12,0" fill="none" stroke="#a89f8d" stroke-width="1.2"/>'
+                 f'<text x="{x + 38}" y="{y + 22.5}">{name}</text></g>')
+    for nid, x, y, w, h, cls, key, title, tcls, subs, paths in nodes:
+        on = " ".join("on-" + p for p in paths.split())
+        g = [f'<g class="node {cls} {on}" data-node="{nid}" tabindex="0" role="button" aria-label="{esc(" ".join(title))}: details">',
+             f'<rect class="box" x="{x}" y="{y}" width="{w}" height="{h}" rx="14"/>',
+             f'<text class="k" x="{x + 16}" y="{y + 25}">{esc(key)}</text>']
+        ty = y + 50
+        for line in title:
+            g.append(f'<text class="{tcls}" x="{x + 16}" y="{ty}">{esc(line)}</text>')
+            ty += 24
+        ty -= 5
+        for line in subs:
+            g.append(f'<text class="s" x="{x + 16}" y="{ty}">{esc(line)}</text>')
+            ty += 17
+        o.append("".join(g) + "</g>")
+    return ('<svg class="dgm" viewBox="0 0 1180 584" role="img" aria-labelledby="dgm-t dgm-d">'
+            '<title id="dgm-t">Architecture of the mirror</title>'
+            '<desc id="dgm-d">beets sends HTTP requests to port 5000 of the MusicBrainz Server, the only service reachable '
+            'from outside the pod. The server answers lookups from PostgreSQL with Valkey as a cache, and forwards searches to Solr. '
+            'Replication packets from metabrainz.org are applied to PostgreSQL; a trigger queues each change in sir.pending_data, '
+            'and the indexer updates Solr. Four volumes hold the database, the indexes and the downloads from data.metabrainz.org.</desc>'
+            + "".join(o) + "</svg>")
+
+
+def diagram_info():
+    v = FIG.get
+    vs = FIG.get("setup.versions") or {}
+    sv = lambda k: md_inline(vs.get(k, ""))
+    info = {
+        "beets": ("beets, or any MusicBrainz client",
+                  f"Talks to the web service, version 2, at <code>http://127.0.0.1:{v('conf.port')}/ws/2/</code>. A lookup by MBID and a search look the same to the client; inside the pod they take different routes.", ""),
+        "musicbrainz": ("musicbrainz · MusicBrainz Server",
+                        f"The website and the web service on port {v('conf.port')}, the only port published outside the pod. It answers lookups from PostgreSQL, with Valkey as an entity cache, and forwards searches to Solr. Once a replication token exists, its cron job fetches and applies the hourly packets.",
+                        f"Container <code>localbrainz_musicbrainz_1</code> · {v('conf.server_processes')} worker processes · about {v('ops.idle_server_gb')} GB of memory when idle · {sv('musicbrainz-docker')}"),
+        "db": ("db · PostgreSQL",
+               "Holds the MusicBrainz database. Every lookup is answered from here, replication packets are applied here, and a trigger copies each replicated change into <code>sir.pending_data</code> for the indexer.",
+               f"Container <code>localbrainz_db_1</code> · PostgreSQL {sv('PostgreSQL')} · schema {v('status.schema')} · {v('status.db_size')} · volume <code>localbrainz_pgdata</code> · about {v('ops.idle_postgres_gb')} GB of memory when idle"),
+        "valkey": ("valkey · Valkey", "Cache and sessions for the server: looked-up entities are kept here so that repeated lookups skip the database.",
+                   f"Container <code>localbrainz_valkey_1</code> · Valkey {sv('Valkey')}"),
+        "search": ("search · Solr",
+                   "SolrCloud with one node and one collection per entity type. A search is answered from Solr's stored documents alone, without touching the database.",
+                   f"Container <code>localbrainz_search_1</code> · Solr {sv('Solr')} · {num(v('status.search')['recording'])} recording documents · {v('ops.disk_search_gb')} GB · volume <code>localbrainz_solrdata</code> · about {v('ops.idle_solr_gb')} GB of memory when idle"),
+        "indexer": ("indexer · SIR, the search index rebuilder",
+                    f"Polls <code>sir.pending_data</code> every {v('ops.poll_s')} seconds, works out which Solr documents a change affects, rebuilds them from the database and deletes the processed rows.",
+                    f"Container <code>localbrainz_indexer_1</code> · SIR {sv('Search indexer (SIR)')} · queue when measured: {v('status.pending')} pending, {v('status.failing')} failing"),
+        "metabrainz": ("metabrainz.org · replication", "Publishes a packet of database changes every hour. Fetching them needs a personal access token, free for non-commercial use.", ""),
+        "data": ("data.metabrainz.org · dumps", f"Full database dumps and matching search index archives, twice a week. <code>./mb fetch</code> downloads and verifies about {v('ops.downloads_gb')} GB.", ""),
+        "pgdata": ("volume localbrainz_pgdata", "The PostgreSQL cluster. Mounted in db.", ""),
+        "solrdata": ("volume localbrainz_solrdata", "Solr home: the indexes and the embedded ZooKeeper state. Mounted in search.", ""),
+        "dbdump": ("volume localbrainz_dbdump", "Downloaded database dumps. Mounted in musicbrainz, read-only in search. Safe to prune once the mirror works.", ""),
+        "solrdump": ("volume localbrainz_solrdump", "Downloaded index archives. Mounted in search, read-only in musicbrainz. Safe to prune once the mirror works.", ""),
+    }
+    return "".join(f'<div class="dgm-info" data-for="{k}" hidden><b class="nm">{esc(a)}</b><p>{b}</p>'
+                   + (f'<div class="facts">{c}</div>' if c else "") + "</div>" for k, (a, b, c) in info.items())
+
+
+def doc_table(path, heading):
+    """A table of a Markdown document, as HTML for the overview."""
+    rows = md_tables(path).get(heading)
+    if not rows:
+        warn(f"{path}: no table under '{heading}'")
+        return ""
+    th = "".join(f"<th>{md_inline(c)}</th>" for c in rows[0])
+    tr = "".join("<tr>" + "".join(f"<td>{md_inline(c)}</td>" for c in r) + "</tr>" for r in rows[1:])
+    return f'<div class="mini-wrap"><table class="mini"><thead><tr>{th}</tr></thead><tbody>{tr}</tbody></table></div>'
+
+
+def seg(parts):
+    """parts: [(class, name, count)] -> thin segmented bar with its legend."""
+    tot = sum(n for _, _, n in parts) or 1
+    bar = "".join(f'<i class="{c}" style="flex:{n}" tabindex="0" data-tip="{esc(name)}|{num(n)} · {pct(n, tot)}"></i>'
+                  for c, name, n in parts if n)
+    leg = "".join(f'<div><i class="{c}"></i><span class="q">{esc(name)}</span><span>{num(n)}</span><span class="p">{pct(n, tot)}</span></div>'
+                  for c, name, n in parts)
+    return f'<div class="seg">{bar}</div><div class="legend">{leg}</div>'
+
+
+def run_card(role, title, tag):
+    g = lambda f: FIG[f"beets.{role}.{f}"]
+    gt = "summary.with_ground_truth."
+    parts = [("c1", "Same release as the library", g(gt + "same_release")),
+             ("c2", "Same release group, another release", g(gt + "same_release_group")),
+             ("c3", "Different release group", g(gt + "different_release_group")),
+             ("c4", "Skipped: no strong recommendation", g(gt + "skipped")),
+             ("c5", "Errored", g(gt + "errored"))]
+    extra = ""
+    if g("summary.resolved_by_id_lookup_alone"):
+        extra = f' {num(g("summary.resolved_by_id_lookup_alone"))} albums were settled by one lookup, without a search.'
+    return f"""<div class="card reveal"><h3>{esc(title)} <span>{esc(tag)}</span></h3>
+  <div class="bigfig">{pct(g("summary.imported"), g("summary.attempted"))}<small>imported</small></div>
+  <div class="sub"><b>{num(g("summary.imported"))}</b> of {num(g("summary.attempted"))} albums in <b>{dur(g("timing.wall_seconds"))}</b>, {num(g("http.requests"))} requests, {num(g("http.failures"))} failed</div>
+  {seg(parts)}
+  <p class="fine">The bar covers the {num(g(gt + "attempted"))} albums whose tags name one release, so the choice can be checked. Of {num(g(gt + "recordings_compared"))} imported tracks, <b>{pct(g(gt + "recordings_same"), g(gt + "recordings_compared"))}</b> got the recording MBID they have in the library.{extra}</p>
+</div>"""
+
+
+def cmp_card():
+    g = lambda f: FIG["compare." + f]
+    rows = [("One album, start to finish", "median", g("a.lookup_median"), g("b.lookup_median"), secs),
+            ("Release lookup", "median request", g("endpoint.lookup.a_median"), g("endpoint.lookup.b_median"), ms),
+            ("Search", "median request", g("endpoint.search.a_median"), g("endpoint.search.b_median"), ms),
+            ("Slowest requests", "95th percentile", g("a.request_p95"), g("b.request_p95"), ms)]
+    h = ""
+    for name, what, a, b, f in rows:
+        mx = max(a, b)
+        h += (f'<div><div class="l">{name}<span>{what}</span></div>'
+              f'<div class="r a"><div class="t"><i style="width:{a / mx * 100:.1f}%" data-tip="Mirror|{f(a)}"></i></div><span>{f(a)}</span></div>'
+              f'<div class="r b"><div class="t"><i style="width:{b / mx * 100:.1f}%" data-tip="musicbrainz.org|{f(b)}"></i></div><span>{f(b)}</span></div></div>')
+    return f"""<div class="card reveal"><h3>Mirror and musicbrainz.org <span>{num(g("albums_in_both"))} albums, one process</span></h3>
+  <div class="keys"><span><i></i>local mirror</span><span><i class="b"></i>musicbrainz.org</span></div>
+  <div class="cmp">{h}</div>
+  <p class="fine">Each pair has its own scale. <b>{num(g("agreeing"))} of {num(g("comparable"))}</b> albums ended the same way on both servers; the candidate lists were identical for {num(g("candidate_lists.identical"))}.</p>
+</div>"""
+
+
+def time_card():
+    g = lambda f: FIG["beets.search." + f]
+    parts = [("c4", "Waiting in beets' own rate limiter", g("http.rate_limit_wait_seconds")),
+             ("c1", "Requests to the mirror", g("http.latency.total")),
+             ("c3", "beets itself: matching, scoring", FIG["derived.search_other_seconds"])]
+    tot = sum(n for _, _, n in parts)
+    bar = "".join(f'<i class="{c}" style="flex:{n}" tabindex="0" data-tip="{esc(name)}|{dur(n)} · {pct(n, tot)}"></i>' for c, name, n in parts)
+    leg = "".join(f'<div><i class="{c}"></i><span class="q">{esc(name)}</span><span>{dur(n)}</span><span class="p">{pct(n, tot)}</span></div>' for c, name, n in parts)
+    return f"""<div class="card reveal"><h3>Where the time goes <span>search run</span></h3>
+  <div class="bigfig">{pct(parts[0][2], tot)}<small>waiting</small></div>
+  <div class="sub">of {dur(tot)} of lookup time, summed over {g("jobs")} processes</div>
+  <div class="seg">{bar}</div><div class="legend">{leg}</div>
+  <p class="fine">beets spaces its requests <b>{FIG["beets.spacing_s"]} s</b> apart, whatever the configuration: {FIG["beets.ceiling_rps"]} requests per second per process. Against the mirror that spacing, not the server, sets the pace.</p>
+</div>"""
+
+
+def load_card():
+    rows = FIG["setup.load"]
+    mx = max(float(r[2]) for r in rows)
+    h = "".join(f'<div class="mrow"><div class="n">{esc(r[0])}<small>{esc(r[1])} at a time · median {esc(r[3])}</small></div>'
+                f'<div class="c">{esc(r[2])}<small>/ s</small></div>'
+                f'<div class="track"><i style="width:{float(r[2]) / mx * 100:.1f}%"></i></div></div>' for r in rows)
+    return f"""<div class="card reveal"><h3>What the server can do <span>requests per second</span></h3>
+  <div class="mlist">{h}</div>
+  <p class="fine">Load test with beets' request shapes on random official releases. No request failed or was refused at any concurrency: the mirror has no rate limiter.</p>
+</div>"""
+
+
+def parse_dur(s):
+    m = re.search(r"(\d+)\s*min", s)
+    x = re.search(r"(\d+)\s*s\b", s)
+    return (int(m[1]) * 60 if m else 0) + (int(x[1]) if x else 0)
+
+
+def timeline():
+    rows = FIG["setup.timeline"]
+    hm = lambda t: int(t[:2]) * 60 + int(t[3:5])
+    items, start = [], None
+    for t, step, d in rows:
+        secs_ = parse_dur(d)
+        if t:
+            start = hm(t) * 60
+            cursor = start
+            items.append((False, step, d, start, secs_))
+        else:
+            items.append((True, step, d, cursor, secs_))
+            cursor += secs_
+    t0 = min(i[3] for i in items)
+    t1 = max(i[3] + i[4] for i in items)
+    t0 -= t0 % 600
+    t1 += -t1 % 600
+    span = t1 - t0
+    ticks = "".join(f'<span style="left:{(t - t0) / span * 100:.2f}%">{t // 3600:02d}:{t % 3600 // 60:02d}</span>'
+                    for t in range(t0, t1 + 1, 600))
+    h = f'<div class="tl-axis"><div class="sp"></div><div class="ticks" aria-hidden="true">{ticks}</div><div></div></div>'
+    for sub, step, d, s, n in items:
+        label = step.split(":")[0].split(" (")[0] if len(step) > 44 else step
+        label = label.split(";")[0]
+        left = (s - t0) / span * 100
+        mark = (f'<i style="left:{left:.2f}%;width:{n / span * 100:.2f}%"></i>' if n >= 30
+                else f'<b style="left:{left:.2f}%"></b>')
+        if sub and not n:
+            mark = ""
+        h += (f'<div class="tl-row{" subrow" if sub else ""}" title="{esc(strip_tags(md_inline(step)))}"><div class="n">{md_inline(label)}</div>'
+              f'<div class="lane">{mark}</div><div class="d">{esc(d.replace("about ", "≈ ").replace(" in total", ""))}</div></div>')
+    first, last = min(i[3] for i in items), max(i[3] for i in items)
+    return f'<div class="tl">{h}</div>', (last - first) // 60
+
+
+SUMMARY = {
+    1: "MetaBrainz maintains the only supported mirror with search. Nothing in the submodule is edited; upgrading is moving the pin.",
+    2: "podman-compose reads the compose file list only from the environment, so the wrapper exports it and every setting itself.",
+    3: "A project-local registries.conf instead of a change to the host's podman configuration.",
+    4: "The mirror is an unauthenticated web application. Opening it to the LAN is a one-line change.",
+    5: "Restoring the index archives MetaBrainz publishes is several times faster than building them, and uses no CPU.",
+    6: "Whether the use is commercial is the user's question to answer, so the tool prints the notice and fetches the public files itself.",
+    7: "Upstream's shared buffers, plus settings that make the import quick on NVMe with plenty of memory.",
+    8: "Checksums and compression are worth more than a tidier write pattern.",
+    9: "No half-configured state: the token file's presence adds the compose files and the hourly schedule.",
+    10: "The indexer always follows the database, so search never needs a second switch.",
+    11: "An exec-form command and an init process: a stop takes seconds instead of minutes, and Solr shuts down cleanly.",
+    12: "A few seconds per start are not worth a local divergence.",
+    13: "One code path and no leftovers: download first, then drop the volumes and rebuild.",
+    14: "Search can briefly return entities the database lacks; the first replication run closes the gap.",
+    15: "A service that starts by itself on someone's desktop is their decision.",
+    16: "The plugin that removes beets' request spacing patches internals, so it is loaded only by choice.",
+}
+
+
+def decisions(page):
+    out = []
+    for m in re.finditer(r'<h2 id="([^"]+)"><span class="hnum">(\d+)</span> (.*?)<a class="anchor".*?</h2>\s*<p>(.*?)</p>', page["body"], re.S):
+        n = int(m[2])
+        s = SUMMARY.get(n) or strip_tags(m[4]).split(". ")[0] + "."
+        out.append(f'<a class="dec" href="{page["out"]}#{m[1]}"><span class="i">{n}</span><span><span class="n">{m[3]}</span>'
+                   f'<span class="s" style="display:block">{esc(s)}</span></span></a>')
+    return out
+
+
+def cheatsheet():
+    try:
+        t = subprocess.run([str(ROOT / "mb"), "help"], capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        t = ""
+    groups, cur = [], None
+    for line in t.splitlines():
+        if not line.strip() or line.startswith(("Usage", "Documentation")):
+            continue
+        if not line.startswith(" "):
+            cur = [line.strip(), []]
+            groups.append(cur)
+        elif cur is not None and re.match(r"  \S", line):
+            p = re.split(r"\s{2,}", line.strip(), maxsplit=1)
+            cur[1].append([p[0], p[1] if len(p) > 1 else ""])
+        elif cur and cur[1]:
+            cur[1][-1][1] = (cur[1][-1][1] + " " + line.strip()).strip()
+    if not groups:
+        die("./mb help printed nothing to build the command overview from")
+    cards = []
+    for title, cmds in groups:
+        rows = "".join(f'<div class="cmd"><code>./mb <b>{esc(c.split()[0])}</b>{esc(c[len(c.split()[0]):])}</code><span>{esc(d)}</span></div>' for c, d in cmds)
+        m = re.match(r"(.*?)\s*\((.*)\)$", title)
+        cards.append(f'<div class="card reveal"><h3>{esc(m[1] if m else title)} <span>{esc(m[2] if m else "")}</span></h3><div class="cmds">{rows}</div></div>')
+    return cards
+
+
+def overview(pages, pending):
+    v = FIG.get
+    by = {p["slug"]: p for p in pages}
+    link = lambda slug, text, frag="": (f'<a href="{by[slug]["out"]}{frag}">{text}</a>' if slug in by else text)
+    when = date_long(v("derived.measured_on"))
+    s = v("status.search")
+    S = lambda f: FIG["beets.search." + f]
+    asof = v("status.data_as_of")
+    asof_d = f'{int(asof[8:10])}{NB}{MONTHS[int(asof[5:7]) - 1][:3]}'
+    token = v("status.token") == "present"
+    wall = S("timing.wall_seconds")
+    tl_html, tl_min = timeline()
+    decs = decisions(by["decisions"]) if "decisions" in by else []
+    cards = cheatsheet()
+    yaml = re.search(r"```yaml\n(.*?)```", (ROOT / "README.md").read_text(), re.S)
+    yaml = comment_dim(re.sub(r"^(\s*[\w-]+):", r'<span class="y">\1</span>:', esc(yaml[1].rstrip(), quote=False), flags=re.M), "yaml") if yaml else ""
+    host = (v("setup.versions") or {}).get("Host")
+    fresh = v("beets.fresh.summary.attempted")
+    doccards = "".join(
+        f'<a class="doccard reveal" href="{p["out"]}"><span class="mono">{esc(p["src"])}</span><strong>{esc(LABELS.get(p["slug"], p["title"]))}</strong><span class="b">{md_inline(p["blurb"])}</span></a>'
+        for p in pages)
+    doccards += "".join(
+        f'<div class="doccard pending reveal"><span class="mono">{esc(p["src"])} · not written yet</span><strong>{esc(Path(p["src"]).stem)}</strong><span class="b">{md_inline(p["blurb"])}</span></div>'
+        for p in pending)
+
+    body = f"""<header class="hero">
+  <div class="wall" aria-hidden="true">{wall_svg()}</div>
+  <div class="wrap top">
+    <a class="brand mono" href="index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;musicbrainz mirror</a>
+    <nav class="toplinks mono" aria-label="Sections"><a href="#architecture">Architecture</a><a href="#beets">beets</a><a href="#operations">Operations</a><a class="keep" href="#docs">Docs</a><a class="keep" href="{REPO}">GitHub</a></nav>
+  </div>
+  <div class="wrap hero-body" id="main">
+    <div class="mono">A local MusicBrainz mirror for beets</div>
+    <h1><span class="num" data-count="{s["recording"]}" title="status.search: {esc(SRCS["status.search"])}">{num(s["recording"])}</span><em>recordings, no rate limit.</em></h1>
+    <p class="lede">The official MusicBrainz server stack (database, web service and search) in <b>five containers</b> on rootless podman, so that <a href="https://beets.io">beets</a> can tag music without the public server's limit of one request per second. In the test below it went through <b>{F("beets.search.summary.attempted")} albums in {dur(wall)}</b>; at the public limit the same {F("beets.search.http.requests")} requests take at least {dur(v("derived.public_seconds"))}.</p>
+    <div><span class="stamp mono"><i></i>One installation, measured on {when}</span></div>
+  </div>
+  <div class="wrap">
+    <div class="tiles">
+      <div class="tile"><div class="v" data-count="{s["release"]}">{num(s["release"])}</div><div class="k mono">Releases</div></div>
+      <div class="tile"><div class="v">{asof_d}<small>{asof[:4]}</small></div><div class="k mono">Data as of</div></div>
+      <div class="tile"><div class="v">{round(S("endpoint.search.median") * 1000)}<small>ms</small></div><div class="k mono">Search, median</div></div>
+      <div class="tile"><div class="v">{round(S("endpoint.lookup.median") * 1000)}<small>ms</small></div><div class="k mono">Release lookup, median</div></div>
+      <div class="tile"><div class="v">{int(wall // 60)}<small>min</small>{int(wall % 60)}<small>s</small></div><div class="k mono">{num(S("summary.attempted"))} albums tagged</div></div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="architecture">
+    <div class="head reveal">
+      <div><div class="mono"><b>01</b>Architecture</div><h2>Five containers, <i>one pod</i></h2></div>
+      <div class="note">Only the web server is reachable from outside the pod, on <b>127.0.0.1:{v("conf.port")}</b>. The dots behind the title are the search indexes: one per 10{NB}000 of {F("derived.search_documents")} documents.</div>
+    </div>
+    <div class="dgm-wrap">
+      <div class="card dgm-card reveal">
+        <div class="dgm-scroll" tabindex="0" role="region" aria-label="Architecture diagram">{diagram()}</div>
+        <div class="dgm-detail" aria-live="polite"><b class="nm">How to read it</b><p>Solid amber is a lookup, red a search, the dashed line is how changes arrive; dotted lines are the one-time load. Point at a service, a source or a volume to see what it does, or pick a path below to follow it.</p></div>
+        {diagram_info()}
+      </div>
+      <div class="paths">
+        <button class="path reveal" type="button" data-path="lookup" aria-pressed="false"><span class="key"></span><strong>Lookup by MBID</strong><ol><li><code>/ws/2/release/&lt;mbid&gt;</code> reaches the server</li><li>It reads the release from PostgreSQL</li><li>Valkey keeps the entity for next time</li></ol></button>
+        <button class="path reveal" type="button" data-path="search" aria-pressed="false"><span class="key search"></span><strong>Search</strong><ol><li><code>/ws/2/release?query=…</code> reaches the server</li><li>It forwards the Lucene query to Solr</li><li>Solr's stored documents are the answer; no database access</li></ol></button>
+        <button class="path reveal" type="button" data-path="fresh" aria-pressed="false"><span class="key fresh"></span><strong>Staying current</strong><ol><li>A cron job fetches the hourly packet</li><li>It is applied to PostgreSQL</li><li>A trigger queues the change in <code>sir.pending_data</code></li><li>The indexer rebuilds the Solr documents</li></ol></button>
+        <button class="path reveal" type="button" data-path="load" aria-pressed="false"><span class="key load"></span><strong>First load</strong><ol><li><code>./mb fetch</code> downloads a dump and the index archives of the same day</li><li><code>import-db</code> fills PostgreSQL</li><li><code>load-search</code> restores Solr</li></ol></button>
+      </div>
+      <div class="grid2 even gap">
+        <div class="card reveal"><h3>The five services <span>{link("operations", "operations")}</span></h3>{doc_table("docs/operations.md", "Operations")}</div>
+        <div class="card reveal"><h3>Where the state is <span>{link("architecture", "architecture")}</span></h3>{doc_table("docs/architecture.md", "Where the state is")}
+          <p class="fine">Nothing in the volumes is unique: everything can be recreated from MetaBrainz's servers, so there is nothing to back up. Idle, the stack holds about <b>{v("ops.idle_gb")} GB</b> of memory and no CPU.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="freshness">
+    <div class="head reveal">
+      <div><div class="mono"><b>02</b>Freshness</div><h2>{"Hourly, <i>from MetaBrainz</i>" if token else "A snapshot, <i>until there is a token</i>"}</h2></div>
+      <div class="note">This installation held MusicBrainz as of <b>{esc(asof)}</b>, replication packet {F("status.packet", str)}, when it was measured.</div>
+    </div>
+    <div class="steps">
+      <div class="card step reveal"><div class="no">1</div><h4>Initial load</h4><p><code>./mb bootstrap</code> imports a full database dump and restores the search indexes MetaBrainz built from that same dump: about {v("ops.downloads_gb")} GB of downloads, about {v("readme.setup_min")} minutes.</p><span class="pill ok">Done</span></div>
+      <div class="card step reveal"><div class="no">2</div><h4>Replication</h4><p>Every hour a cron job in the server container downloads the next packets from metabrainz.org and applies them to PostgreSQL. It needs a personal access token.</p><span class="pill {"ok" if token else "wait"}">{"Running hourly" if token else "No token yet"}</span></div>
+      <div class="card step reveal"><div class="no">3</div><h4>Live indexing</h4><p>A trigger copies every replicated change to <code>sir.pending_data</code>. The indexer polls it every {v("ops.poll_s")} seconds and updates Solr; changes are searchable within {v("ops.searchable_s")} seconds.</p><span class="pill {"ok" if token else "wait"}">{"Following" if token else "Idle"}: {v("status.pending")} pending, {v("status.failing")} failing</span></div>
+    </div>
+    <div class="grid2 even gap">
+      <div class="card reveal"><h3>Switch replication on <span>{link("operations", "how to get a token", "#replication")}</span></h3>
+<pre class="code">./mb token        <span class="c"># save the MetaBrainz access token</span>
+./mb up           <span class="c"># recreate the server with token and cron job</span>
+./mb replicate    <span class="c"># apply every outstanding packet now</span></pre>
+        <p class="fine">{"" if token else "Without a token steps 2 and 3 never fire and the mirror stays at the dump. "}A release added to MusicBrainz after the data's date does not exist on the mirror: its lookup answers 404.</p></div>
+      <div class="card reveal"><h3>Or refresh from a new dump <span>no token needed</span></h3>
+<pre class="code">./mb bootstrap --recreate</pre>
+        <p class="fine">MetaBrainz publishes a dump and matching index archives twice a week. Before refreshing after <b>{date_long(v("ops.solr10_date"))}</b>, read {link("operations", "the upgrade notes", "#upgrade")}: Solr 10 is announced for that date and the pinned Solr 9 may not load newer archives.</p></div>
+    </div>
+  </section>
+
+  <section id="beets">
+    <div class="head reveal">
+      <div><div class="mono"><b>03</b>beets</div><h2>Three lines <i>of configuration</i></h2></div>
+      <div class="note">Without <b>ratelimit</b> beets treats the mirror like the public server and still waits a second between requests.</div>
+    </div>
+    <div class="grid2">
+      <div class="card reveal"><h3>~/.config/beets/config.yaml <span>beets {ver("beets (test harness)")}</span></h3><pre class="code">{yaml}</pre>
+        <p class="fine">If the configuration has a <code>plugins:</code> line, it must include <code>musicbrainz</code>. MBIDs and the musicbrainz.org URLs beets stores are the same whichever server answered.</p></div>
+      <div class="card reveal"><h3>What an album costs</h3>
+        <div class="mlist">
+          <div class="mrow"><div class="n">Tags already hold the release MBID<small>one lookup</small></div><div class="c">1<small>request</small></div></div>
+          <div class="mrow"><div class="n">Found by search<small>one search, one lookup per result</small></div><div class="c">{v("beets.per_search_album")}<small>requests</small></div></div>
+          <div class="mrow"><div class="n">beets' own ceiling, per process<small>not configurable</small></div><div class="c">{v("beets.ceiling_rps")}<small>requests / s</small></div></div>
+          <div class="mrow"><div class="n">musicbrainz.org<small>the public limit</small></div><div class="c">{v("public.rps")}<small>request / s</small></div></div>
+        </div>
+        <p class="fine">Details, the request shapes and an optional plugin that lifts beets' own ceiling: {link("beets", "beets") if "beets" in by else "the beets page (not written yet)"} and {link("beets-harness", "the test harness")}.</p></div>
+    </div>
+  </section>
+
+  <section id="measured">
+    <div class="head reveal">
+      <div><div class="mono"><b>04</b>Measured</div><h2>{num(S("summary.attempted"))} albums <i>in {dur(wall)}</i></h2></div>
+      <div class="note">beets {esc(str(S("beets_version")))} in a container, {S("jobs")} processes, tags only, on {when}{f", on {esc(host)}" if host else ""}. The library's tags are the ground truth.</div>
+    </div>
+    <div class="grid2 even">
+      {run_card("search", "Search run", "identifiers stripped")}
+      {run_card("lookup", "Lookup run", "MBIDs in the tags")}
+    </div>
+    <div class="grid3 gap">
+      {cmp_card()}
+      {time_card()}
+      {load_card()}
+    </div>
+    <div class="gap reveal">{
+      run_card("fresh", "Fresh, untagged downloads", "second test") if fresh else
+      '<div class="slot"><div class="f">soon</div><div><h4>Fresh, untagged downloads</h4><p>The runs above re-tag a library that beets has matched before, so label, catalogue number and country are already in the tags and help the match. A second test on music that has never been tagged is the more representative one for new imports. It has not been run yet; its figures will appear here.</p></div></div>'}
+    </div>
+    <div class="grid4 gap">
+      <div class="rec reveal"><div class="mono">Requests failed</div><div class="f">{num(S("http.failures") + v("beets.lookup.http.failures"))}</div><div class="t">of {num(S("http.requests") + v("beets.lookup.http.requests"))}</div><div class="u">Both full runs, none retried</div></div>
+      <div class="rec reveal"><div class="mono">Albums per minute</div><div class="f">{num(S("timing.albums_per_minute"))}</div><div class="t">searching, {S("jobs")} processes</div><div class="u">{num(v("beets.lookup.timing.albums_per_minute"))} when the tags hold MBIDs</div></div>
+      <div class="rec reveal"><div class="mono">Full workflow</div><div class="f">{num(v("beets.sample.summary.imported"))}<small>of {num(v("beets.sample.summary.attempted"))}</small></div><div class="t">albums copied and tagged</div><div class="u">{dur(v("beets.sample.timing.wall_seconds"))}, one process, complete files</div></div>
+      <div class="rec reveal"><div class="mono">Same outcome as musicbrainz.org</div><div class="f">{num(v("compare.agreeing"))}<small>of {num(v("compare.comparable"))}</small></div><div class="t">albums</div><div class="u">The other: another release of the same group</div></div>
+    </div>
+  </section>
+
+  <section id="operations">
+    <div class="head reveal">
+      <div><div class="mono"><b>05</b>Operations</div><h2>Everything goes <i>through ./mb</i></h2></div>
+      <div class="note">Start to answering in about <b>{v("ops.ready_s")} seconds</b>, a clean stop in under {v("ops.stop_s")}. Nothing starts by itself unless asked. {link("operations", "Operations runbook")}.</div>
+    </div>
+    <div class="grid2 even">{cards[0]}<div style="display:grid;gap:24px;align-content:start">{"".join(cards[1:2] + cards[3:])}</div></div>
+    {f'<div class="gap">{cards[2]}</div>' if len(cards) > 2 else ""}
+  </section>
+
+  <section id="setup">
+    <div class="head reveal">
+      <div><div class="mono"><b>06</b>First setup</div><h2>Answering <i>after {tl_min} minutes</i></h2></div>
+      <div class="note">The first setup on {when}, times in UTC. The download ran alongside the import; one after the other, as <code>./mb bootstrap</code> does it, takes about {v("readme.setup_min")} minutes. {link("setup-log", "Setup log")}.</div>
+    </div>
+    <div class="card reveal">{tl_html}</div>
+  </section>
+
+  <section id="decisions">
+    <div class="head reveal">
+      <div><div class="mono"><b>07</b>Decisions</div><h2>{len(decs)} choices, <i>written down</i></h2></div>
+      <div class="note">What was decided while setting this up, and why, so that it can be revisited.</div>
+    </div>
+    <div class="decs reveal">{"".join(decs)}</div>
+  </section>
+
+  <section id="docs">
+    <div class="head reveal">
+      <div><div class="mono"><b>08</b>Documentation</div><h2>Read <i>the rest</i></h2></div>
+      <div class="note">Every page is rendered from a Markdown file in the repository.</div>
+    </div>
+    <div class="doccards">{doccards}</div>
+  </section>
+  {footer("")}
+</main>"""
+    return shell("localbrainz · a local MusicBrainz mirror for beets",
+                 "A local MusicBrainz mirror (database, web service and search) on rootless podman, so that beets can tag "
+                 "music without the public server's rate limit: architecture, measurements and documentation.", "", body)
+
+
+# ----------------------------------------------------------------------------
+# checks
+# ----------------------------------------------------------------------------
+class Scan(HTMLParser):
+    VOID = {"meta", "link", "br", "hr", "img", "input", "circle", "rect", "path", "polygon", "line"}
+
+    def __init__(self):
+        super().__init__()
+        self.ids, self.hrefs, self.stack, self.bad = set(), [], [], []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if "id" in a:
+            if a["id"] in self.ids:
+                self.bad.append(f"duplicate id {a['id']}")
+            self.ids.add(a["id"])
+        for k in ("href", "src"):
+            if k in a:
+                self.hrefs.append(a[k])
+        if tag not in self.VOID:
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.stack.pop()
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        if not self.stack or self.stack[-1] != tag:
+            self.bad.append(f"</{tag}> does not close <{self.stack[-1] if self.stack else '?'}> (line {self.getpos()[0]})")
+            if tag in self.stack:
+                while self.stack.pop() != tag:
+                    pass
+        else:
+            self.stack.pop()
+
+
+def check():
+    scans, errors = {}, []
+    for f in sorted(SITE.rglob("*.html")):
+        s = Scan()
+        s.feed(f.read_text())
+        scans[f] = s
+        errors += [f"{f.relative_to(SITE)}: {b}" for b in s.bad + [f"unclosed <{t}>" for t in s.stack]]
+    n = 0
+    for f, s in scans.items():
+        for h in s.hrefs:
+            if h.startswith(("http://", "https://", "data:", "mailto:")):
+                continue
+            n += 1
+            if h.startswith("/") or h.startswith("file:"):
+                errors.append(f"{f.relative_to(SITE)}: absolute link {h}")
+                continue
+            path, _, frag = h.partition("#")
+            target = (f.parent / path).resolve() if path else f
+            if not target.is_file() or SITE not in target.parents:
+                errors.append(f"{f.relative_to(SITE)}: broken link {h}")
+            elif frag and target in scans and frag not in scans[target].ids:
+                errors.append(f"{f.relative_to(SITE)}: no anchor #{frag} in {target.relative_to(SITE)}")
+    if errors:
+        die("site check failed:\n  " + "\n  ".join(errors))
+    return len(scans), n
+
+
+# ----------------------------------------------------------------------------
+def main():
+    global OLD, STALE, TODAY
+    import datetime
+    args = sys.argv[1:]
+    if set(args) - {"--no-status"}:
+        sys.exit(__doc__)
+    if not (ROOT / "README.md").exists() or not (ROOT / "docs").is_dir():
+        die(f"{ROOT} does not look like the repository root")
+    for f in FONTS:
+        if not (SITE / "fonts" / f).exists():
+            die(f"site/fonts/{f} is missing (the fonts are not generated; restore them from git)")
+    TODAY = datetime.date.today().isoformat()
+    OLD, STALE = load_data(), set()
+    collect_figures("--no-status" in args)
+
+    pages, pending = discover()
+    by_src = {p["src"]: p for p in pages}
+    with ThreadPoolExecutor(6) as ex:
+        list(ex.map(lambda p: render_page(p, by_src), pages))
+
+    (SITE / "docs").mkdir(parents=True, exist_ok=True)
+    (SITE / "assets").mkdir(exist_ok=True)
+    wanted = {SITE / p["out"] for p in pages}
+    for f in (SITE / "docs").glob("*.html"):
+        if f not in wanted:
+            f.unlink()
+    for p in pages:
+        (SITE / p["out"]).write_text(doc_html(p, pages, pending))
+    (SITE / "index.html").write_text(overview(pages, pending))
+    for a in ("site.css", "site.js"):
+        shutil.copyfile(SRC / a, SITE / "assets" / a)
+    (SITE / ".nojekyll").touch()
+    save_data()
+    n_pages, n_links = check()
+    print(f"build-site: {n_pages} pages, {n_links} internal links checked, {len(FIG)} figures in site/data.js"
+          + (f", {len(WARN)} warning(s)" if WARN else ""))
+
+
+if __name__ == "__main__":
+    main()

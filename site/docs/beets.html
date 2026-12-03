@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>beets and the mirror · localbrainz</title>
+<meta name="description" content="For beets 2.14, in ~/.config/beets/config.yaml:">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html" aria-current="page">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html" aria-current="page">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / beets</div>
+      <h1>beets and the mirror</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/docs/beets.md">docs/beets.md</a></div>
+    </div>
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#configuration">Configuration</a></li><li><a class="h2" href="#what-beets-asks-the-server">What beets asks the server</a></li><li><a class="h2" href="#beets-own-speed-limit">beets&#x27; own speed limit</a></li><li><a class="h2" href="#test-results">Test results</a></li><li><a class="h3" href="#the-existing-library-2320-albums">The existing library (2320 albums)</a></li><li><a class="h3" href="#real-files-copy-and-write-24-albums">Real files, copy and write (24 albums)</a></li><li><a class="h3" href="#the-mirror-against-musicbrainzorg-12-albums">The mirror against musicbrainz.org (12 albums)</a></li><li><a class="h3" href="#fresh-downloads">Fresh downloads</a></li><li><a class="h3" href="#effect-of-the-plugin">Effect of the plugin</a></li><li><a class="h2" href="#limits-of-the-mirror-for-tagging">Limits of the mirror for tagging</a></li></ul></details>
+    <article class="prose">
+<h2 id="configuration">Configuration<a class="anchor" href="#configuration" aria-label="Link to this section">#</a></h2>
+<p>For beets 2.14, in <code class="nb">~/.config/beets/config.yaml</code>:</p>
+<div class="pre-wrap"><span class="lang">yaml</span><pre tabindex="0"><code>musicbrainz:
+  host: 127.0.0.1:5000    <span class="c"># host:port only; no http://, no path</span>
+  https: no
+  ratelimit: 100          <span class="c"># requests per second; beets&#39; default is 1, also for a mirror</span></code></pre></div>
+<ul>
+<li>If your configuration has a <code class="nb">plugins:</code> line, <code class="nb">musicbrainz</code> must be on it. A <code class="nb">plugins:</code> list replaces beets' default (<code class="nb">[musicbrainz]</code>); without the plugin beets has no metadata source and every import ends in "no candidates". <code class="nb">beet version</code> lists the loaded plugins.</li>
+<li><code class="nb">ratelimit</code> matters. Setting only <code class="nb">host</code> leaves beets at one request per second, as if it were talking to the public server.</li>
+<li>To go back to musicbrainz.org, delete the three lines. With <code class="nb">host: musicbrainz.org</code> beets ignores the other two.</li>
+<li>From another machine, use this machine's address instead of <code class="nb">127.0.0.1</code> after <a href="../docs/operations.html#expose-the-mirror-on-the-lan">opening the mirror to the LAN</a>.</li>
+</ul>
+<p>What does not change: MBIDs and tags are the same whichever server answered. <code class="nb">fetchart</code> still talks to coverartarchive.org, <code class="nb">chroma</code> to acoustid.org. <code class="nb">mbcollection</code> edits collections on musicbrainz.org and cannot work against a mirror.</p>
+<h2 id="what-beets-asks-the-server">What beets asks the server<a class="anchor" href="#what-beets-asks-the-server" aria-label="Link to this section">#</a></h2>
+<p>Per album, beets 2.14 sends (traced with the harness):</p>
+<ul>
+<li>If the files carry a release MBID: one release lookup, <code>/ws/2/release/&lt;mbid&gt;?inc=artists+media+recordings+...+genres+tags</code>. PostgreSQL answers it in about 50 ms.</li>
+<li>Otherwise: one search, <code>/ws/2/release?limit=5&amp;query=release:(&lt;album&gt;) artist:(&lt;artist&gt;)</code>, answered by Solr in about 15 ms, and then one lookup for each of the five results. Six requests in all.</li>
+</ul>
+<p><code class="nb">./mb smoke</code> sends exactly these (and the variants for compilations and singletons) and checks the answers.</p>
+<h2 id="beets-own-speed-limit">beets' own speed limit<a class="anchor" href="#beets-own-speed-limit" aria-label="Link to this section">#</a></h2>
+<p>The mirror does not limit anything, but beets does, twice:</p>
+<ol type="1">
+<li><code class="nb">musicbrainz.ratelimit</code>, default one request per second. Configurable; set it to 100.</li>
+<li>A fixed spacing of 0.25 s between any two HTTP requests, built into beets 2.14 with no setting: <strong>four requests per second per beets process, at most.</strong></li>
+</ol>
+<p>With the configuration above, a searched album therefore takes about 1.5 s (six requests), of which about 0.3 s is the mirror working and the rest is beets waiting for itself. Against musicbrainz.org the same album takes 7 s or more.</p>
+<p><code class="nb">beets/plugins/localbrainz.py</code> removes the second limit, for requests to the configured MusicBrainz host only and never for musicbrainz.org:</p>
+<div class="pre-wrap"><span class="lang">yaml</span><pre tabindex="0"><code>pluginpath: ~/code/localbrainz/beets/plugins
+plugins: [musicbrainz, localbrainz]</code></pre></div>
+<p>It patches beets internals and is therefore optional; if a future beets changes them, it logs a warning and does nothing. Measured effect: see below.</p>
+<h2 id="test-results">Test results<a class="anchor" href="#test-results" aria-label="Link to this section">#</a></h2>
+<p>All runs: beets 2.14.1 in a throwaway container, quiet mode (<code class="nb">beet import -q</code>: apply a match only when beets is confident, otherwise skip), default matching settings, 3 December 2026, mirror data as of 2 December. The harness and its method are described in <a href="../docs/beets-harness.html">beets/README.md</a>.</p>
+<h3 id="the-existing-library-2320-albums">The existing library (2320 albums)<a class="anchor" href="#the-existing-library-2320-albums" aria-label="Link to this section">#</a></h3>
+<p><code class="nb">/mnt/music</code> was tagged by beets before, so its MusicBrainz IDs serve as the answer key. Two runs over metadata-only copies of all 25 456 tracks, eight beets processes:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th></th>
+<th>IDs stripped: beets must search</th>
+<th>IDs kept: beets looks them up</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Wall time</td>
+<td>7 min 22 s</td>
+<td>2 min 9 s</td>
+</tr>
+<tr>
+<td>Requests (failed)</td>
+<td>13 922 (0)</td>
+<td>3 632 (0)</td>
+</tr>
+<tr>
+<td>Imported</td>
+<td>88.4%</td>
+<td>91.0%</td>
+</tr>
+<tr>
+<td>Same release as the library</td>
+<td>77.4%</td>
+<td>94.0%</td>
+</tr>
+<tr>
+<td>Same album, another pressing</td>
+<td>13.3%</td>
+<td>0</td>
+</tr>
+<tr>
+<td>A different album</td>
+<td>0.1% (3 albums)</td>
+<td>0</td>
+</tr>
+<tr>
+<td>Skipped by quiet mode</td>
+<td>9.1%</td>
+<td>6.0%</td>
+</tr>
+<tr>
+<td>Tracks with the library's recording MBID</td>
+<td>97.0%</td>
+<td>99.7%</td>
+</tr>
+</tbody>
+</table></div>
+<p>At one request per second the search run alone would take close to four hours on musicbrainz.org.</p>
+<p>This test is optimistic for new music: stripping the IDs leaves the label, catalogue number and country that beets wrote earlier, and beets uses them to pick the pressing.</p>
+<h3 id="real-files-copy-and-write-24-albums">Real files, copy and write (24 albums)<a class="anchor" href="#real-files-copy-and-write-24-albums" aria-label="Link to this section">#</a></h3>
+<p>24 complete albums (228 FLAC files, 5.9 GB) copied from the library with their IDs stripped, imported into a throwaway beets library with <code class="nb">copy: yes</code> and <code class="nb">write: yes</code>: all 24 imported in 37 s, 19 as the same release, 5 as another pressing of the same album, none wrong. The copies carry the MusicBrainz IDs afterwards and still pass <code class="nb">flac -t</code>; the sources are untouched.</p>
+<h3 id="the-mirror-against-musicbrainzorg-12-albums">The mirror against musicbrainz.org (12 albums)<a class="anchor" href="#the-mirror-against-musicbrainzorg-12-albums" aria-label="Link to this section">#</a></h3>
+<p>The same 12 albums, IDs stripped, once against each server:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th></th>
+<th>Mirror</th>
+<th>musicbrainz.org</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Time for the 12 albums</td>
+<td>17.8 s</td>
+<td>93 s</td>
+</tr>
+<tr>
+<td>Median request time</td>
+<td>43 ms</td>
+<td>282 ms</td>
+</tr>
+<tr>
+<td>Failed requests</td>
+<td>0</td>
+<td>0</td>
+</tr>
+</tbody>
+</table></div>
+<p>11 of 12 albums ended the same way (9 the same release, 2 skipped by both). For the twelfth the two servers proposed different pressings of the same album: the public search returned a different set of five candidates, and the mirror's choice was the one the library has. Public search results are not stable from one minute to the next, so small differences of this kind are expected and are not mirror errors.</p>
+<p>Getting that public run at all took five attempts: musicbrainz.org answered "The MusicBrainz web server is currently busy" (HTTP 503) to the first four.</p>
+<h3 id="fresh-downloads">Fresh downloads<a class="anchor" href="#fresh-downloads" aria-label="Link to this section">#</a></h3>
+<p>The representative test: 426 complete, freshly downloaded releases (4975 tracks, 127 GiB; FLAC, MP3 and AAC) that beets had never seen, read in place and read-only, tags exactly as downloaded. One beets process with the <code class="nb">localbrainz</code> plugin:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table>
+<tbody>
+<tr>
+<td>Imported by quiet mode</td>
+<td>345 of 426 (81.0%)</td>
+</tr>
+<tr>
+<td>Skipped</td>
+<td>81</td>
+</tr>
+<tr>
+<td>Failed requests</td>
+<td>0 of 2526</td>
+</tr>
+<tr>
+<td>Wall time</td>
+<td>2 min 24 s</td>
+</tr>
+</tbody>
+</table></div>
+<p>There are no MusicBrainz IDs to check against, but most releases come with an <code class="nb">origin.yaml</code> sidecar naming the edition. For the 337 imported releases that have one, beets' choice agrees on the label for 91.4%, on the original year for 97.9%, on the edition year for 89.2%, on the media for 74.1% and on the catalogue number for 65.5%. In other words beets finds the right album and often another edition of it: the tags carry no catalogue number or media, so it cannot tell editions apart. The largest single group is a CD rip matched to the digital release.</p>
+<p>Of the skipped releases, every one had candidates and 31 had a best candidate with a distance below 0.10, which an interactive user would probably accept. Releases from 2026 were imported at 77.6%, those from 2025 at 91.0%: the mirror's age (one day) is not what holds matches back.</p>
+<p>A separate run with <code class="nb">copy</code> and <code class="nb">write</code> on eight releases confirmed the real workflow from a read-only source: copies made as btrfs reflinks, MusicBrainz IDs written to the copies, sources unchanged.</p>
+<h3 id="effect-of-the-plugin">Effect of the plugin<a class="anchor" href="#effect-of-the-plugin" aria-label="Link to this section">#</a></h3>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th></th>
+<th>Without</th>
+<th>With <code class="nb">localbrainz</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>100 albums searched, one beets process</td>
+<td>150.7 s</td>
+<td>31.8 s (4.7 times faster)</td>
+</tr>
+<tr>
+<td>Time per album, median</td>
+<td>1.50 s</td>
+<td>0.27 s</td>
+</tr>
+<tr>
+<td>2320 albums searched, eight processes</td>
+<td>442 s</td>
+<td>126 s</td>
+</tr>
+<tr>
+<td>Failed requests</td>
+<td>0</td>
+<td>0</td>
+</tr>
+</tbody>
+</table></div>
+<p>Every album ended the same way with and without the plugin. Under the eight-process load the mirror served 110 requests per second with a median of 52 ms.</p>
+<h2 id="limits-of-the-mirror-for-tagging">Limits of the mirror for tagging<a class="anchor" href="#limits-of-the-mirror-for-tagging" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>It knows MusicBrainz as of its last dump or replication packet (<code class="nb">./mb status</code>). A release added later is not there: files that name its MBID get a 404 and are usually skipped; searches cannot find it. This is the reason to set up <a href="../docs/operations.html#replication">replication</a>.</li>
+<li>Until the first replication run, searches can return a handful of releases that the database does not have yet (<a href="../docs/decisions.html">decision 14</a>); beets ignores them.</li>
+<li>beets gives every request ten seconds. The slowest of the 17 000 requests in the runs above took 1.1 s.</li>
+</ul>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="operations.html"><span class="mono">← Previous</span><strong>Operations</strong></a><a class="next" href="architecture.html"><span class="mono">Next →</span><strong>Architecture</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#configuration">Configuration</a></li><li><a class="h2" href="#what-beets-asks-the-server">What beets asks the server</a></li><li><a class="h2" href="#beets-own-speed-limit">beets&#x27; own speed limit</a></li><li><a class="h2" href="#test-results">Test results</a></li><li><a class="h3" href="#the-existing-library-2320-albums">The existing library (2320 albums)</a></li><li><a class="h3" href="#real-files-copy-and-write-24-albums">Real files, copy and write (24 albums)</a></li><li><a class="h3" href="#the-mirror-against-musicbrainzorg-12-albums">The mirror against musicbrainz.org (12 albums)</a></li><li><a class="h3" href="#fresh-downloads">Fresh downloads</a></li><li><a class="h3" href="#effect-of-the-plugin">Effect of the plugin</a></li><li><a class="h2" href="#limits-of-the-mirror-for-tagging">Limits of the mirror for tagging</a></li></ul></aside>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>

@@ -11,6 +11,10 @@ pinned as a git submodule and left untouched, plus the configuration and
 tooling needed to run it with podman on this machine. Everything goes through
 one script, `./mb`.
 
+Overview with the architecture diagram and measurements:
+<https://fredrik.github.io/localbrainz/> (generated from this repository by
+`tools/build-site`, sources in `site/`).
+
 ## Use it with beets
 
 The mirror listens on `http://127.0.0.1:5000` (and `http://localhost:5000`).

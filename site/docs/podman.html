@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Running upstream&#x27;s compose project on rootless podman · localbrainz</title>
+<meta name="description" content="Upstream documents Docker with Docker Compose v2. This host has rootless podman 6.2 and podman-compose 1.6 (docker is the podman-docker shim). What differs, and how this repository deals with it:">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%2315120e'/%3E%3Cg fill='%23a89f8d'%3E%3Ccircle cx='9.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='9.5' r='2.6'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.6'/%3E%3Ccircle cx='22.5' cy='22.5' r='2.6'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='4' fill='%23f6a623'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../assets/site.css">
+<script>document.documentElement.className = 'js';</script>
+</head>
+<body class="docpage">
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar"><div class="wrap">
+  <a class="brand mono" href="../index.html"><span class="pod"></span>localbrainz&nbsp;/&nbsp;docs</a>
+  <nav class="toplinks mono" aria-label="Site"><a href="../index.html">Overview</a><a href="../index.html#architecture">Architecture</a><a href="https://github.com/fredrik/localbrainz">GitHub</a></nav>
+  <details class="mnav"><summary class="mono">Pages</summary><div class="sheet"><nav aria-label="Pages"><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html" aria-current="page">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav></div></details>
+</div></header>
+<div class="wrap doc">
+  <nav class="side" aria-label="Documentation"><span class="mono">Documentation</span><ul class="navlist"><li><a href="../index.html">Overview</a></li><li><a href="readme.html">README</a></li><li><a href="operations.html">Operations</a></li><li><a href="beets.html">beets</a></li><li><a href="architecture.html">Architecture</a></li><li><a href="decisions.html">Decisions</a></li><li><a href="podman.html" aria-current="page">Podman</a></li><li><a href="setup-log.html">Setup log</a></li><li><a href="beets-harness.html">beets test harness</a></li><li><a href="claude.html">For coding agents</a></li></ul></nav>
+  <main id="main">
+    <div class="doc-head">
+      <div class="mono"><b>Docs</b> / Podman</div>
+      <h1>Running upstream's compose project on rootless podman</h1>
+      <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/docs/podman.md">docs/podman.md</a></div>
+    </div>
+    
+    <article class="prose">
+<p>Upstream documents Docker with Docker Compose v2. This host has rootless podman 6.2 and podman-compose 1.6 (<code class="nb">docker</code> is the <code class="nb">podman-docker</code> shim). What differs, and how this repository deals with it:</p>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
+<thead>
+<tr>
+<th>Upstream assumes</th>
+<th>On podman here</th>
+<th>What localbrainz does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code class="nb">COMPOSE_FILE</code> in <code class="nb">.env</code> selects the compose files (<code class="nb">admin/configure add ...</code>)</td>
+<td>podman-compose reads <code class="nb">COMPOSE_FILE</code> from the process environment only; the <code class="nb">.env</code> entry is ignored without a warning</td>
+<td><code class="nb">./mb</code> builds the list and exports it</td>
+</tr>
+<tr>
+<td>Admin scripts call <code>docker compose ps --status running -q &lt;svc&gt;</code></td>
+<td><code class="nb">podman-compose ps</code> only knows <code class="nb">-q</code></td>
+<td><code class="nb">./mb</code> checks containers with <code class="nb">podman inspect</code>; upstream's <code class="nb">admin/</code> scripts are not used</td>
+</tr>
+<tr>
+<td><code class="nb">admin/purge-message-queues</code> hard-codes <code class="nb">sudo docker compose</code></td>
+<td>no sudo, no docker</td>
+<td>not used</td>
+</tr>
+<tr>
+<td>Image short names resolve to Docker Hub</td>
+<td>podman has no search registry configured and cannot prompt without a TTY</td>
+<td>project-local <code class="nb">conf/registries.conf</code> via <code class="nb">CONTAINERS_REGISTRIES_CONF</code></td>
+</tr>
+<tr>
+<td>Port 5000 published on all interfaces, and Docker bypasses UFW</td>
+<td>rootless podman forwards ports from user space, so the host firewall (ufw is active) applies</td>
+<td>published on <code class="nb">127.0.0.1</code> only</td>
+</tr>
+<tr>
+<td><code class="nb">mem_swappiness: 1</code> on the search service</td>
+<td>cgroup v2 has no per-container swappiness; podman-compose drops the key</td>
+<td>nothing; noted here</td>
+</tr>
+<tr>
+<td>Interactive data-use question in the download scripts</td>
+<td>fails without a terminal</td>
+<td><code class="nb">./mb fetch</code> downloads directly and prints the notice (decision 6)</td>
+</tr>
+<tr>
+<td><code class="nb">logging: json-file</code> with <code class="nb">max-size</code>/<code class="nb">max-file</code></td>
+<td>podman accepts the options (<code class="nb">json-file</code> is its <code class="nb">k8s-file</code> driver)</td>
+<td>unchanged</td>
+</tr>
+<tr>
+<td>Container names <code class="nb">musicbrainz-docker-db-1</code></td>
+<td>podman-compose uses underscores and puts the stack in a pod</td>
+<td>names are <code>localbrainz_&lt;service&gt;_1</code>, pod <code class="nb">pod_localbrainz</code></td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="upstream-behaviour-that-podman-made-visible">Upstream behaviour that podman made visible<a class="anchor" href="#upstream-behaviour-that-podman-made-visible" aria-label="Link to this section">#</a></h2>
+<p>Not podman's fault, but found here and handled in <code class="nb">compose/localbrainz.yml</code> or <code class="nb">./mb</code>:</p>
+<ul>
+<li><strong>Solr never received stop requests.</strong> The image's <code class="nb">CMD</code> is in shell form, so <code class="nb">/bin/sh</code> is PID 1 and does not forward SIGTERM. Docker kills the container after 10 seconds; with a sensible grace period every stop took the whole period. Fixed with an exec-form <code class="nb">command</code>, which lets Solr's scripts run it under <code class="nb">tini</code>. The web server's <code class="nb">start.sh</code> has the same flaw; it gets <code class="nb">init: true</code>. (Decision 11.)</li>
+<li><strong>Empty named volumes change owner.</strong> Podman hands an empty named volume to the user of whichever container mounts it next. The archive volume was created for Solr's user, then re-owned by the root container that downloads into it, and Solr could no longer read its own directory. <code class="nb">./mb load-search</code> gives it back before restoring.</li>
+<li><strong>Static resources are rebuilt at every start</strong> of the web server (a stale file-name test in upstream's <code class="nb">start.sh</code>). Five seconds; left alone. (Decision 12.)</li>
+<li><strong><code class="nb">/select</code> is not a general query endpoint.</strong> MetaBrainz's Solr configuration makes it a dismax handler: <code class="nb">q=*:*</code> returns nothing and <code class="nb">q=mbid:...</code> matches the wrong documents. Use <code class="nb">/advanced</code> for Lucene syntax when poking at Solr directly.</li>
+</ul>
+<h2 id="things-to-know-when-using-podman-compose-directly">Things to know when using podman-compose directly<a class="anchor" href="#things-to-know-when-using-podman-compose-directly" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Always go through <code class="nb">./mb compose ...</code>. Plain <code class="nb">podman-compose</code> in <code class="nb">musicbrainz-docker/</code> sees only upstream's base file and a different project name; it would try to create a second, unconfigured stack.</li>
+<li><code class="nb">podman-compose --dry-run up</code> is not dry: it creates the named volumes and the network.</li>
+<li>Relative paths in every compose file are resolved against the directory of the <em>first</em> file (the submodule). Files that live in this repository are referenced through absolute paths that <code class="nb">./mb</code> exports.</li>
+<li>Root inside a container is the invoking user outside it. Files written to a bind mount are owned by you; the Solr volumes are owned by a sub-UID (use <code class="nb">podman unshare</code> to look inside them from the host).</li>
+<li>Reach the published port as <code class="nb">127.0.0.1:5000</code>. <code class="nb">localhost</code> may resolve to <code class="nb">::1</code> first, where nothing listens.</li>
+</ul>
+
+    </article>
+    <nav class="pager" aria-label="More documentation"><a class="prev" href="decisions.html"><span class="mono">← Previous</span><strong>Decisions</strong></a><a class="next" href="setup-log.html"><span class="mono">Next →</span><strong>Setup log</strong></a></nav>
+    <div class="docfoot"><footer>
+  <div class="mono">localbrainz · figures: one installation, 3 December 2026<br>Source and documentation: <a href="https://github.com/fredrik/localbrainz">github.com/fredrik/localbrainz</a></div>
+  <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
+</footer></div>
+  </main>
+  <div></div>
+</div>
+<div id="tip" role="status"></div>
+<script src="../assets/site.js"></script>
+</body>
+</html>
