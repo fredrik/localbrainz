@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+#
+# mb - run the local MusicBrainz mirror with rootless podman.
+#
+# Thin wrapper around podman-compose and the upstream musicbrainz-docker
+# project (git submodule in ./musicbrainz-docker). It exists because
+# podman-compose only honours COMPOSE_FILE from the process environment, not
+# from a .env file, so upstream's `admin/configure` workflow does not work.
+# See docs/podman.md.
+
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+UPSTREAM=$ROOT/musicbrainz-docker
+TOKEN_FILE=$ROOT/secrets/metabrainz_access_token
+
+die() { echo "mb: $*" >&2; exit 1; }
+info() { echo "mb: $*" >&2; }
+
+# --- environment -------------------------------------------------------------
+
+load_env() {
+  [[ -f $UPSTREAM/docker-compose.yml ]] ||
+    die "submodule missing; run: git -C '$ROOT' submodule update --init"
+
+  set -a
+  # shellcheck source=conf/defaults.env
+  source "$ROOT/conf/defaults.env"
+  # shellcheck source=/dev/null
+  [[ -f $ROOT/local.env ]] && source "$ROOT/local.env"
+  set +a
+
+  # Resolve Docker Hub short names for this project only.
+  export CONTAINERS_REGISTRIES_CONF=$ROOT/conf/registries.conf
+
+  # Paths referenced from compose files. Relative paths in any compose file
+  # resolve against the directory of the first one (the submodule), so
+  # everything that lives in this repository is passed as an absolute path.
+  export LOCALBRAINZ_ROOT=$ROOT
+  export METABRAINZ_ACCESS_TOKEN_PATH=$TOKEN_FILE
+
+  local files=(
+    "$UPSTREAM/docker-compose.yml"
+    "$ROOT/compose/localbrainz.yml"
+  )
+  COMPOSE_FILE=$(IFS=:; echo "${files[*]}")
+  export COMPOSE_FILE
+}
+
+compose() {
+  (cd "$UPSTREAM" && exec podman-compose "$@")
+}
+
+# --- commands ----------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+Usage: ./mb <command> [args]
+
+Stack
+  up                  Create and start all services
+  down                Stop and remove the containers (data volumes are kept)
+  ps                  List the containers of the stack
+  logs [svc...]       Show logs (pass -f to follow)
+  compose <args>      Run podman-compose with the stack's environment
+
+Run ./mb help for this text.
+EOF
+}
+
+main() {
+  local cmd=${1:-help}
+  [[ $# -gt 0 ]] && shift
+
+  case "$cmd" in
+    help | -h | --help) usage ;;
+    up) load_env; compose up -d "$@" ;;
+    down) load_env; compose down "$@" ;;
+    ps) load_env; compose ps "$@" ;;
+    logs) load_env; compose logs "$@" ;;
+    compose) load_env; compose "$@" ;;
+    *) die "unknown command '$cmd' (try: ./mb help)" ;;
+  esac
+}
+
+main "$@"

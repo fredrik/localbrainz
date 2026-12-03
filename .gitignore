@@ -1,0 +1,8 @@
+# Machine-local settings (same syntax as conf/defaults.env)
+/local.env
+
+# Secrets: MetaBrainz replication access token
+/secrets/
+
+# Runtime state: beets test data, run logs, reports
+/var/

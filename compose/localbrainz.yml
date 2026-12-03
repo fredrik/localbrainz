@@ -1,0 +1,3 @@
+# Description: localbrainz overrides on top of upstream docker-compose.yml
+
+services: {}
