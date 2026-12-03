@@ -9,6 +9,7 @@ import sys
 COMMANDS = {
     "prepare-sample": "prepare_sample",
     "prepare-stubs": "prepare_stubs",
+    "prepare-incoming": "prepare_incoming",
     "import": "run_import",
     "check-server": "check_server",
     "report": "report",

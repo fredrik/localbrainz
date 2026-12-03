@@ -2,13 +2,19 @@
 
 Runs [beets](https://beets.io/) in a throwaway podman container against a
 MusicBrainz server of your choice (the local mirror on `127.0.0.1:5000`, or
-musicbrainz.org) and measures how well it tags real albums from the music
-library: how many albums it imports, how many it skips, whether it picks the
-release the library already knows to be right, and how long it takes.
+musicbrainz.org) and measures how well it tags real music: how many albums it
+imports, how many it skips, whether it picks the right release, and how long
+it takes. "Right" is judged against the MusicBrainz IDs an already tagged
+library carries, or, for new music that beets has never seen, against the
+edition named in an `origin.yaml` file next to the music.
 
 Nothing is installed on the host. beets, its Python dependencies and the
 harness' own Python code all run inside the image `localhost/localbrainz-beets`.
-The music library is only ever mounted read-only.
+The music is only ever mounted read-only.
+
+`plugins/localbrainz.py` is a small beets plugin for everyday use with a
+private mirror: it removes the one speed limit beets has no setting for. See
+[The localbrainz plugin](#the-localbrainz-plugin).
 
 - [Quick start](#quick-start)
 - [Commands](#commands)
@@ -16,6 +22,7 @@ The music library is only ever mounted read-only.
 - [Run directories and reports](#run-directories-and-reports)
 - [How beets 2.14.1 talks to MusicBrainz](#how-beets-2141-talks-to-musicbrainz)
 - [Pointing your own beets at the mirror](#pointing-your-own-beets-at-the-mirror)
+- [The localbrainz plugin](#the-localbrainz-plugin)
 - [Design decisions](#design-decisions)
 - [Running at scale](#running-at-scale)
 - [Limitations](#limitations)
@@ -39,6 +46,12 @@ beets/harness report mirror-noids
 beets/harness import --dataset stubs --variant noids --limit 25 --server 127.0.0.1:5000 --run-name mirror-noids-25
 beets/harness import --dataset stubs --variant noids --limit 25 --server musicbrainz.org --https --run-name public-noids-25
 beets/harness compare mirror-noids-25 public-noids-25
+
+# New music that beets has never seen, used where it is (read-only).
+echo 'BEETS_HARNESS_INCOMING=~/music/incoming' >> beets/local.env   # once; or pass --source DIR
+beets/harness prepare-incoming
+beets/harness import --dataset incoming --server 127.0.0.1:5000 --full-speed --run-name incoming
+beets/harness report incoming
 ```
 
 ## Commands
@@ -51,7 +64,9 @@ commands are non-interactive.
 | `build [podman build args]` | Builds `localhost/localbrainz-beets` from `Containerfile`. Any other command builds the image first if it is missing. |
 | `prepare-sample [--albums N] [--seed S] [--max-gb G]` | Copies N albums (default 24, at most 12 GB) in full to `var/beets/sample/`. |
 | `prepare-stubs [--limit N] [--seed S] [--workers W] [--verify-originals N] [--force]` | Writes metadata-only FLAC stubs for the whole library, or for N albums, to `var/beets/stubs/`. |
+| `prepare-incoming [--source DIR] [--settle-minutes N]` | Takes stock of a directory of new releases and writes a manifest to `var/beets/incoming/`. Copies nothing. |
 | `import --dataset sample\|stubs --variant ids\|noids --server HOST[:PORT] [options]` | Runs `beet -vv import -q` against the server and records everything in `var/beets/runs/<run>/`. |
+| `import --dataset incoming [--source DIR] --server HOST[:PORT] [options]` | The same for the complete releases of the incoming directory, read where they are. |
 | `check-server --server HOST[:PORT] [--https] [--dataset D] [--count N]` | Sends the lookup and the search beets would send for N albums (default 3) and shows status, time and size. Starts no import. |
 | `report <run> [--brief]` | Compares a run with the ground truth; writes `report.json` and `report.md`, prints the Markdown. |
 | `compare <runA> <runB> [--all]` | Per-album comparison of two runs over the same dataset, with timing ratios; writes `compare-<runB>.md` and `.json` into run A's directory. |
@@ -62,10 +77,13 @@ Options of `import`:
 |---|---|
 | `--server HOST[:PORT]` | Goes into `musicbrainz.host`. For the public server it has to be exactly `musicbrainz.org`. |
 | `--https` | `musicbrainz.https: yes`. Always on for musicbrainz.org. |
-| `--ratelimit N` | `musicbrainz.ratelimit` (integer requests per second). Default 100; forced to 1 for musicbrainz.org. beets never exceeds 4 requests per second per process, [whatever N is](#rate-limiting). |
+| `--ratelimit N` | `musicbrainz.ratelimit` (integer requests per second). Default 100; forced to 1 for musicbrainz.org. beets never exceeds 4 requests per second per process, [whatever N is](#rate-limiting), unless `--full-speed` is given. |
+| `--full-speed` | Loads [the localbrainz plugin](#the-localbrainz-plugin), which removes beets' fixed 0.25 s between requests to a private mirror. Refused for musicbrainz.org. `run.json` records that it was used and whether it took effect. |
 | `--limit N`, `--seed S` | Only a deterministic pseudo-random subset of N albums. The same seed selects the same albums in every run of a dataset, and the first N are always contained in the first N+1. |
-| `--only GLOB` | Only albums whose `Artist/Album` path matches (repeatable), e.g. `--only 'Burial/*'`. |
-| `--mode tagonly\|full` | `tagonly` (default for stubs): `copy: no`, `write: no`, nothing is touched. `full` (default for sample): beets copies into `<run>/library` and writes tags, the real workflow. |
+| `--only GLOB` | Only albums whose path in the dataset (`Artist/Album`, or the release directory for incoming) equals or matches the pattern (repeatable), e.g. `--only 'Burial/*'`. |
+| `--mode tagonly\|full` | `tagonly` (default for stubs and incoming): `copy: no`, `write: no`, nothing is touched. `full` (default for sample): beets copies into `<run>/library` and writes tags there, the real workflow. The copies are reflinks where the file system can make them (`import.reflink: auto`). |
+| `--max-copy-gb G` | `full` mode refuses to copy more than G GB (default 20); narrow the selection with `--limit` or `--only`, or raise it. |
+| `--source DIR` | incoming: the directory the manifest was prepared from, if it is not `BEETS_HARNESS_INCOMING`. |
 | `--jobs N` | Splits the albums over N concurrent beets processes, each with its own library. Not allowed for musicbrainz.org. |
 | `--run-name NAME` | Directory below `var/beets/runs/`. Default `<timestamp>-<dataset>-<variant>-<server>`. An existing run is only replaced with `--force`. |
 | `--set KEY=VALUE` | Any other beets setting, dotted key and YAML value, e.g. `--set musicbrainz.search_limit=10` or `--set 'match.preferred.countries=[SE, XE]'` (repeatable). |
@@ -83,12 +101,16 @@ Exit status:
 | `prepare-*` | 0, or 1 if any file failed verification. |
 
 Environment variables: `BEETS_HARNESS_MUSIC` (library, default `/mnt/music`),
+`BEETS_HARNESS_INCOMING` (directory of new releases, no default),
 `BEETS_HARNESS_VAR` (data directory, default `<repository>/var/beets`),
-`BEETS_HARNESS_IMAGE` (image name).
+`BEETS_HARNESS_IMAGE` (image name). The same `KEY=VALUE` lines can go into the
+untracked file `beets/local.env`, which the harness reads on every start; a
+variable set in the environment wins over the file.
 
 ## Datasets
 
-Both datasets exist in two tag variants:
+There are three datasets. Two are made from a library that beets has tagged
+before (`sample`, `stubs`), and they exist in two tag variants:
 
 | Variant | Tags | What beets does |
 |---|---|---|
@@ -98,7 +120,9 @@ Both datasets exist in two tag variants:
 Note that `noids` removes identifiers, not knowledge: label, catalogue number,
 country and media tags written by an earlier beets run remain, and beets uses
 them when it scores candidates. It is the right test for re-tagging this
-library, and an optimistic one for freshly ripped music.
+library, and an optimistic one for music beets has never seen. That is what
+the third dataset, [`incoming`](#incoming-new-music-used-where-it-is), is for:
+new releases, read where they are, with the tags they came with.
 
 ### sample: full copies
 
@@ -157,6 +181,64 @@ leaves every file as it is. They make the dataset match the selection exactly,
 so album directories that are no longer selected (smaller `--limit`, albums
 deleted from the library) are removed from `var/beets/`.
 
+### incoming: new music, used where it is
+
+The library above was tagged by beets before, which makes it a friendly test.
+The `incoming` dataset is a directory of new releases that beets has never
+seen, one release per subdirectory:
+
+```
+~/music/incoming/Some Artist - Some Album (2024) [FLAC]/01 - First Track.flac
+~/music/incoming/Some Artist - Some Album (2024) [FLAC]/origin.yaml
+~/music/incoming/Another Artist - Double Album/Disc 1/01 - Opening.flac
+~/music/incoming/Another Artist - Double Album/Disc 2/01 - Reprise.flac
+```
+
+Nothing is copied or stubbed. The directory is mounted read-only into the
+container and beets reads the real files in place, so `prepare-incoming` and
+`import --dataset incoming` are safe to run while the directory is still being
+filled, and cannot change it. There is no built-in location: name the directory
+with `--source DIR`, or set `BEETS_HARNESS_INCOMING` in the environment or in
+`beets/local.env`. The dataset has one variant, `asis` (the tags as they are),
+which `import` assumes when `--variant` is left out.
+
+A release directory may contain an optional `origin.yaml` sidecar file listing
+the edition (label, catalogue number, year, media) and the expected files with
+their sizes. The harness uses it for two things.
+
+**Completeness.** Only complete releases are imported. `prepare-incoming`
+decides:
+
+| Situation | Verdict |
+|---|---|
+| `origin.yaml` lists the files | Complete when every listed audio file is there with exactly the listed size. A file that is shorter is still arriving, or was cut off. |
+| `origin.yaml` is missing, or cannot be trusted (it does not parse, or lists fewer files than it announces) | Complete when no file in the directory was modified in the last 10 minutes (`--settle-minutes`). |
+| No audio file at all | "Without audio yet": not imported. |
+
+Listed files that are not audio (cover images, logs, cue sheets) do not decide
+anything, although the manifest notes when they are missing or differ: beets
+does not read them, and their listed sizes are not reliable (for 32 of 426
+complete releases a cover image was larger on disk than in the list).
+`import` checks again, right before it starts beets, that every file of a
+release still has the size and modification time the manifest recorded, and
+leaves out releases that changed in between.
+
+**Reference.** New music has no MusicBrainz IDs to check beets' choice against.
+The edition in `origin.yaml` is the yardstick instead: see
+[the report](#the-report-for-incoming).
+
+The unit handed to `beet import` is the release directory, so beets does its
+own multi-disc handling inside it, exactly as it would for you. It usually
+makes one album out of a directory (also out of `Disc 1`, `Disc 2`, ...), but
+it may find several; the harness records every one of them under the release
+directory it came from.
+
+`manifest.jsonl` has one entry per release directory, complete or not: `state`
+(`complete`, `incomplete`, `no_audio`), `completeness` (`origin` or `mtime`),
+`problems` and `notes` in words, the `origin` fields, and for complete releases
+the same tag summary as the other datasets plus `formats`, `audio_dirs`,
+`audio_bytes` and `tags_have_mbids`.
+
 ### Manifest format
 
 One JSON object per album directory, in `manifest.jsonl`. Values are read with
@@ -198,12 +280,13 @@ With `--jobs N` the per-process files are in `shard-01/` ... `shard-NN/`;
 `run.json`, `manifest.jsonl` and the merged `albums.jsonl` stay at the top.
 Paths inside these files are container paths: `/data` is `var/beets`.
 
-`report` puts every attempted album into exactly one of three states:
+`report` puts every attempted album into exactly one of these states:
 
 | State | Meaning |
 |---|---|
 | imported | beets applied a match and the album is in the library. |
 | skipped | Quiet mode found no strong recommendation (or no candidate at all) and skipped the album. |
+| partly imported | Only for incoming: beets made several albums out of one release directory and imported some of them. |
 | errored | A request for this album failed (exception, or a status of 400 or above other than 404), beets logged an error during its lookup, or beets never reached a decision. This wins over the other two states: beets itself treats a failed request as "no candidates" and carries on, and such a result says nothing about tagging quality. |
 
 Imported albums with ground truth are then classed as same release, same
@@ -216,6 +299,43 @@ status counts and latencies.
 
 A `report` or `import` that ends with a Problems section or exit status 3 is
 telling you not to read the outcome table as a tagging result.
+
+### The report for incoming
+
+A release directory of the incoming dataset has no MusicBrainz IDs to compare
+with, so its report is built around `origin.yaml` instead:
+
+- **Outcome** per release directory: imported, skipped, errored, and "partly
+  imported" when beets found several albums in one directory and skipped some
+  of them. A table by year (the original year in `origin.yaml`) shows whether
+  recent releases fare worse; a release newer than the server's data cannot be
+  found.
+- **Agreement with origin.yaml** for the imported albums: does the release
+  beets chose have the label, catalogue number, edition year, original year and
+  media that `origin.yaml` names? Each comparison is "agree", "differ" or "not
+  comparable" (one side has no value), and the totals are given as "agree where
+  comparable".
+- **Imported**: one row per album with the directory, the edition according to
+  `origin.yaml`, the release beets chose, its distance, the four yes/NO/-
+  answers and the MBID.
+- **Skipped**: one row per album with the year, the best candidate's distance
+  and largest penalties, and how that candidate compares with `origin.yaml`;
+  then every skipped album in detail with all candidates. This is what an
+  interactive import would have put in front of you.
+
+The comparison is forgiving about spelling and strict about substance
+(`lib/origin.py`):
+
+| Attribute | Agrees when |
+|---|---|
+| label | One of the release's labels equals one of the labels `origin.yaml` names (it may name several, separated by `/`), ignoring case, punctuation and words like "Records", or one contains the other. "Self-released" and `[no label]` are no value. |
+| catalogue number | One of the release's catalogue numbers equals one that `origin.yaml` names, ignoring case, spaces and punctuation. A bare number that equals the release's barcode counts as well. |
+| edition year | The release's year equals the edition year. |
+| original year | The first release year of the release group equals the original year. |
+| media | `WEB` matches "Digital Media"; `CD` matches every format containing "CD" (so also "Enhanced CD" or "Hybrid SACD"); `Vinyl`, `SACD`, `Cassette`, `DVD`, `Blu-Ray` and `DAT` likewise. |
+
+beets itself only keeps the first label and catalogue number of a release;
+the observer plugin records all of them for this comparison.
 
 ## How beets 2.14.1 talks to MusicBrainz
 
@@ -276,7 +396,9 @@ Two limiters are stacked, and only the first is configurable:
    (`beetsplug/_utils/musicbrainz.py:619`).
 2. `RateLimitAdapter(rate_limit=0.25)`, mounted on the session for `http://`
    and `https://`: at least 0.25 s between the starts of two requests
-   (`beetsplug/_utils/requests.py:89`, `106-137`). There is no option for it.
+   (`beetsplug/_utils/requests.py:89`, `106-137`). There is no option for it;
+   [the localbrainz plugin](#the-localbrainz-plugin) replaces it for a private
+   mirror.
 
 Measured against a server on loopback that answers in a millisecond:
 
@@ -328,8 +450,8 @@ for example
 Search terms are lower-cased and Lucene special characters are escaped with a
 backslash.
 
-Sent by beets in a test run, but to a port where nothing listened, so no
-server has answered it yet:
+Seen in the full runs against the mirror (110 times in 13 922 requests), not
+against musicbrainz.org:
 
 | When | Request |
 |---|---|
@@ -358,11 +480,11 @@ How many requests an album costs (`beets/autotag/match.py:383-451`):
   2.14.1 considers it a likely Various Artists release and replaces the artist
   in the search by the Various Artists MBID
   (`beets/autotag/source.py:27-30`, `beetsplug/musicbrainz.py:714-719`). The
-  search then only covers compilations. 110 of the 2320 albums in the stubs
-  dataset (4.7%) have mixed track artists and only 14 of them are compilations,
-  so expect roughly a hundred `noids` albums to be skipped for this reason, on
-  any server. `ids` runs are not affected. (The query was observed; that the
-  albums end up skipped is inferred.)
+  search terms are alternatives, not conditions, so the album can still be
+  found by its title, but it is found less often: in the full `noids` run on
+  the mirror, 96 albums by a single artist were searched this way and 24 of
+  them (25%) were skipped, against 11% of all other albums. `ids` runs are not
+  affected.
 - **Search results are not stable on musicbrainz.org.** The same query
   returned two different sets of five releases twelve minutes apart: the
   release group has many releases, and which five make the cut varies. beets
@@ -406,15 +528,17 @@ musicbrainz:
 | `plugins` | Without a `plugins:` line of your own, nothing is needed: `musicbrainz` is loaded by default. With one, a list that lacks `musicbrainz` leaves beets without any metadata source, and every import ends in "no candidates". Check with `beet version`. |
 | `host` | Selects the server. The value is used as is, so `http://127.0.0.1:5000` would become `http://http://127.0.0.1:5000`. Use `127.0.0.1`, not `localhost`, when beets runs in a container with host networking. |
 | `https: no` | This is the default; it is written out because it only has an effect for a custom host. |
-| `ratelimit: 100` | **Required for speed.** Setting `host` alone keeps the default of one request per second, as if the mirror were the public server. Any value from 4 up is equivalent, because beets has a second, built-in limit of 4 requests per second that cannot be configured. Must be an integer. |
+| `ratelimit: 100` | **Required for speed.** Setting `host` alone keeps the default of one request per second, as if the mirror were the public server. Any value from 4 up is equivalent, because beets has a second, built-in limit of 4 requests per second that cannot be configured ([the localbrainz plugin](#the-localbrainz-plugin) lifts it). Must be an integer. |
 | `ratelimit_interval: 1` | The default, written out for clarity. |
 
 What changes and what does not:
 
-- A search-based album match costs 6 requests: at best 1.5 s on the mirror,
-  given the ceiling of 4 requests per second, against 6 s or more on
-  musicbrainz.org. An album whose tags already hold the release MBID costs one
-  request.
+- A search-based album match costs 6 requests: 1.5 s on the mirror (measured;
+  the ceiling of 4 requests per second accounts for 1.2 s of it), or 0.3 s with
+  the localbrainz plugin, against 6 s or more on musicbrainz.org. An album whose
+  tags already hold the release MBID costs one request.
+- To go faster than 4 requests per second, add
+  [the localbrainz plugin](#the-localbrainz-plugin) of this repository.
 - To go back to the public server, delete `host` (or the whole section). With
   `host: musicbrainz.org` the other three lines are ignored.
 - The mirror is as fresh as its last dump or replication packet. A release
@@ -431,12 +555,74 @@ What changes and what does not:
 - MBIDs and the `musicbrainz.org` URLs beets stores are the same whichever
   server answered.
 
+## The localbrainz plugin
+
+`plugins/localbrainz.py` lifts the ceiling of 4 requests per second for a
+private mirror. It is meant for your everyday beets configuration, and it is
+what `import --full-speed` loads.
+
+```yaml
+pluginpath: /path/to/localbrainz/beets/plugins
+plugins: [musicbrainz, localbrainz]
+
+musicbrainz:
+  host: 127.0.0.1:5000
+  https: no
+  ratelimit: 100          # still applies: the plugin does not touch this limit
+
+localbrainz:
+  min_interval: 0             # seconds between requests to the mirror (default 0)
+  allow_public_address: no    # yes if your own mirror has a public address
+```
+
+What it does depends on `musicbrainz.host`:
+
+| `musicbrainz.host` | Effect |
+|---|---|
+| A loopback or private address, or a name that resolves only to such addresses | Requests to that server are `min_interval` apart instead of 0.25 s. |
+| `musicbrainz.org` in any spelling, with or without port, or a subdomain of it | Nothing. |
+| Any other address that is reachable from the internet | Nothing, with a warning, unless `allow_public_address: yes`. |
+
+Requests to every other host (cover art, lyrics, ...) keep beets' own spacing.
+`musicbrainz.ratelimit` keeps its meaning: left at its default of 1 it would
+still hold beets to one request per second, and the plugin says so when it
+loads.
+
+How it works: beets enforces the spacing in an HTTP adapter class that takes
+the interval as a constructor argument. Once all plugins are loaded, the plugin
+mounts a second instance of that class, with `min_interval`, for URLs that
+start with the mirror's address, on the session beets uses for MusicBrainz. No
+beets code is replaced. It relies on two beets internals
+(`beetsplug._utils.musicbrainz.MusicBrainzAPI` and
+`beetsplug._utils.requests.RateLimitAdapter`, as of 2.14.1); if a beets version
+does not have them in that shape, or `min_interval` is not a number, the
+plugin logs a warning and beets runs at its normal speed. `beet -vv version`
+shows what it did.
+
+Measured against the mirror, same albums with and without the plugin:
+
+| | without | with | |
+|---|---:|---:|---|
+| 100 albums, `noids`, one process: wall time | 150.7 s | 31.8 s | 4.7 times faster |
+| ... lookup time per album, median | 1.50 s | 0.27 s | |
+| ... time waiting in beets' rate limiters | 119.1 s | 0.2 s | |
+| ... time in requests | 25.3 s | 25.1 s | the mirror is now what takes the time |
+| 2320 albums, `noids`, `--jobs 8`: wall time | 442 s | 126 s | 3.5 times faster |
+| ... requests per second, average | 31 | 110 | |
+| ... request time, median / 95th percentile | 0.047 s / 0.099 s | 0.052 s / 0.111 s | |
+| ... failed requests | 0 | 0 | of 13 922 each |
+
+In both pairs every album ended the same way with and without the plugin: the
+same release where one was chosen, the same skips, identical candidate lists.
+
 ## Design decisions
 
 - **Explicit album directories.** `beet import` is given every album directory
-  as its own argument rather than the dataset root. beets otherwise merges
-  neighbouring directories whose names look like parts of a multi-disc set
-  (`... CD 1`, `BCD-2`), and one directory would no longer be one result.
+  (for incoming: every release directory) as its own argument rather than the
+  dataset root. beets otherwise merges neighbouring directories whose names
+  look like parts of a multi-disc set (`... CD 1`, `BCD-2`), and one directory
+  would no longer be one result. Inside a release directory beets is left to
+  its own devices.
 - **`duplicate_action: keep`.** By default quiet mode silently skips an album
   whose artist and album name are already in the library, which would count
   the second of two editions as a skip. With `keep` both are imported and the
@@ -468,9 +654,26 @@ What changes and what does not:
   one request per second, `--jobs` is refused, other spellings of the host
   name are refused (beets would treat them as a private mirror), and more than
   50 albums need `--public-ok`.
-- **`full` mode deletes its library copy** after dumping it, unless
-  `--keep-library` is given: beets makes real copies, one sample-sized
-  directory per run.
+- **`full` mode copies as reflinks and deletes the copy afterwards.** The
+  generated configuration has `import.reflink: auto`, so on btrfs or XFS the
+  library copy shares its data with the source and beets only rewrites the
+  tags; elsewhere beets falls back to ordinary copies. beets needs a Python
+  module called `reflink` for this, which does not install without a compiler,
+  so the harness brings a minimal one (`lib/shims/reflink.py`, one `ioctl`).
+  Before the copy is deleted (unless `--keep-library`), the harness reads the
+  tags of every copied file back and counts those that carry MusicBrainz IDs;
+  for incoming it also checks that no source file changed size or modification
+  time during the run. Both go into `run.json`.
+- **Incoming releases are judged complete by their audio files only**, and the
+  check is repeated right before the import. See
+  [the dataset](#incoming-new-music-used-where-it-is).
+- **One release directory is one unit, whatever beets makes of it.** Every
+  record of the observer plugin carries the directory that was handed to
+  `beet import`, so several albums found in one directory, or several disc
+  directories merged into one album, are all reported under that directory.
+- **No built-in location for incoming.** Where new music lives is a matter of
+  the machine, so it comes from `--source`, the environment or the untracked
+  `beets/local.env`, never from the repository.
 - **Process pool for stubs.** Reading is I/O-bound but verification with
   mediafile is CPU-bound, so `prepare-stubs` uses worker processes, each
   reading one album at a time; the number of workers is the number of
@@ -478,27 +681,36 @@ What changes and what does not:
 
 ## Running at scale
 
-The whole stubs dataset is 2320 albums, 2219 of them with ground truth.
+Measured against the mirror on 127.0.0.1 (10 server processes), stubs dataset,
+2320 albums of which 2219 have ground truth:
 
-| Run | Requests | One process | `--jobs 8` |
-|---|---|---|---|
-| `ids` | About 1 per album with ground truth, 6 for the rest: roughly 2800 | 12 minutes or more | 2 minutes or more |
-| `noids` | About 6 per album: roughly 14 000 | 58 minutes or more | 8 minutes or more |
+| Run | Requests | Wall time | Albums per minute |
+|---|---:|---:|---:|
+| `noids`, `--jobs 8` | 13 922 | 7 min 22 s | 315 |
+| `noids`, `--jobs 8 --full-speed` | 13 922 | 2 min 6 s | 1100 |
+| `ids`, `--jobs 8` | 3 632 | 2 min 9 s | 1078 |
+| `noids`, 100 albums, one process | 599 | 2 min 31 s | 40 |
+| `noids`, 100 albums, one process, `--full-speed` | 599 | 32 s | 189 |
 
-These are lower bounds from beets' ceiling of 4 requests per second per
-process; they hold while the mirror answers a release lookup in well under
-0.25 s and are otherwise set by the mirror. The only measurement so far is a
-3-album smoke test against the mirror: release lookups took 0.06 s (median),
-searches 0.01 s, and a `noids` album 1.48 s, of which 1.1 s were spent waiting
-in beets' own rate limiter. That fits the table; how the mirror behaves under
-`--jobs 8` is untested.
+No request failed in any of them, and none needed a retry.
 
-- `--jobs N` is the knob. Each beets process is sequential (beets' `threaded`
-  option runs the pipeline stages in threads, but looks albums up one after
-  another), so N processes send up to 4 N requests per second. The mirror runs
-  `MUSICBRAINZ_SERVER_PROCESSES` server processes (10 in `conf/defaults.env`).
+- Without `--full-speed` a beets process spends most of its time waiting for
+  its own limiter: 1.5 s per `noids` album, of which 0.25 s is the mirror. One
+  process then needs about an hour for the whole `noids` set; `--jobs N`
+  divides that, because each process has its own limiter.
+- With `--full-speed` the mirror sets the pace: a release lookup takes 0.044 s
+  (median) with one process and 0.058 s with eight, a search 0.011 s. Eight
+  processes made 110 requests per second on average; the 95th percentile of
+  the request time rose from 0.08 s to 0.11 s and the slowest request took
+  1.1 s, far from beets' 10 s timeout.
+- Each beets process is sequential (beets' `threaded` option runs the pipeline
+  stages in threads, but looks albums up one after another), so the number of
+  processes is the number of concurrent requests. More than
+  `MUSICBRAINZ_SERVER_PROCESSES` (10 in `conf/defaults.env`) has not been
+  tried.
 - Against musicbrainz.org expect 7 s per album in `noids` (measured: 22 s for
-  3 albums) and 1 to 2 s in `ids`. 25 albums are about 150 requests.
+  3 albums, 94 s for 12) and 1 to 2 s in `ids`. 25 albums are about 150
+  requests.
 - A `noids` run directory grows by about 25 KB per album (`beet-verbose.log`
   and `tasks.jsonl` 8 KB each, the rest less): some 60 MB for the whole
   library.
@@ -510,7 +722,12 @@ in beets' own rate limiter. That fits the table; how the mirror behaves under
 - The harness tests album imports in quiet mode with default matching
   settings. An interactive user who picks among candidates would get more
   albums tagged than "imported" shows.
-- FLAC only. Albums in other formats are left out of both datasets.
+- The sample and stubs datasets are FLAC only; albums of the library in other
+  formats are left out. The incoming dataset takes whatever beets can read.
+- For incoming, agreement with `origin.yaml` says whether beets picked the
+  edition the file names, not whether `origin.yaml` is right, and a release
+  can be the right one while differing in an attribute (a digital edition of a
+  CD has no catalogue number). Read "differ" as "look at this one".
 - Requests are attributed to the album whose lookup is in progress. This is
   exact because beets looks albums up one at a time; it would not be for a
   plugin that makes requests in a later pipeline stage.
@@ -521,8 +738,7 @@ in beets' own rate limiter. That fits the table; how the mirror behaves under
 
 ## What was verified
 
-On 2026-12-03. The mirror only came up at the very end, so everything but the
-last item was done without it:
+On 2026-12-03:
 
 - `build` from a clean state (image removed, `--no-cache`), and the automatic
   build when the image is missing.
@@ -547,9 +763,32 @@ last item was done without it:
   injected 503 responses (retried, run clean), a server answering 502 (errored
   after 31 s), a release answering 404, `--set`, and `compare`.
 - `shellcheck` on `harness`: clean.
-- A smoke test against the mirror on `127.0.0.1:5000`, the same 3 albums:
-  `check-server` passed; `noids` 3 imported, all the same release, 18 requests
-  in 5.2 s; `ids` 3 imported, 3 requests in 2.0 s; no failed request.
-  `compare` with the public `noids` run: 2 of 3 albums the same release, the
-  third another release of the same group because the public search had
-  returned a different set of five. Nothing larger has been run.
+- Against the mirror on `127.0.0.1:5000`, later the same day: the full stubs
+  set in both variants and the speed comparisons, with the figures given under
+  [Running at scale](#running-at-scale) and
+  [The localbrainz plugin](#the-localbrainz-plugin). `noids`: 2051 of 2320
+  imported; of the 2219 with ground truth 1717 the same release (77.4%), 296
+  another release of the same group, 3 another group, 203 skipped. `ids`: 2112
+  imported, 2085 of 2219 the same release, 134 skipped. On 12 albums run
+  against both servers, 9 got the same release, 2 were skipped by both and 1
+  got another release of the same group.
+- The incoming dataset, on a directory of 472 release directories: 426
+  complete (4975 tracks, 127 GiB; FLAC, MP3 and AAC), 46 without audio.
+  `import --dataset incoming --full-speed`, one process, tagonly: 2 min 24 s,
+  2526 requests, none failed; 345 releases imported (81.0%), 81 skipped, none
+  errored. For the 337 imported albums with an `origin.yaml`, the chosen
+  release agreed on the label for 91.4%, the catalogue number for 65.5%, the
+  edition year for 89.2%, the original year for 97.9% and the media for 74.1%
+  of those where both sides have a value; for 205 nothing contradicted
+  `origin.yaml`. The commonest difference is a CD for which beets chose the
+  digital release of the same album. Of the 84 skipped albums, 33 had a
+  candidate carrying the catalogue number `origin.yaml` names. beets split 2
+  directories into several albums (disc directories it does not recognise as
+  one set) and skipped them.
+- `--mode full` on 8 incoming releases: 58 files copied as reflinks, all 58
+  carry MusicBrainz IDs afterwards (checked with mutagen as well), and 16
+  source files had the same SHA-256, size and modification time before and
+  after.
+- The localbrainz plugin against eleven `musicbrainz.host` settings without
+  network (public names in several spellings, public and private addresses,
+  a bad `min_interval`), and in imports as described above.

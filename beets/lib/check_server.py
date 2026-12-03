@@ -20,7 +20,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness check-server", description=__doc__.split("\n\n")[0])
     ap.add_argument("--server", required=True, metavar="HOST[:PORT]")
     ap.add_argument("--https", action="store_true")
-    ap.add_argument("--dataset", choices=common.DATASETS,
+    ap.add_argument("--dataset", choices=("stubs", "sample"),
                     help="where to take test albums from (default: stubs, else sample)")
     ap.add_argument("--count", type=int, default=3, metavar="N",
                     help="number of albums to try (default: 3; at most 3 for musicbrainz.org)")

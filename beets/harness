@@ -12,12 +12,31 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 ROOT=$(dirname -- "$HERE")
 
-IMAGE=${BEETS_HARNESS_IMAGE:-localhost/localbrainz-beets}
-MUSIC_DIR=${BEETS_HARNESS_MUSIC:-/mnt/music}
-VAR_DIR=${BEETS_HARNESS_VAR:-$ROOT/var/beets}
-
 die() { echo "harness: $*" >&2; exit 1; }
 info() { echo "harness: $*" >&2; }
+
+# Machine-local settings: the untracked file local.env next to this script,
+# plain KEY=VALUE shell syntax, e.g. BEETS_HARNESS_INCOMING=~/music/incoming.
+# A variable that is already set in the environment keeps its value.
+load_local_env() {
+  local file=$HERE/local.env var
+  local -a preset=()
+  [[ -f $file ]] || return 0
+  for var in BEETS_HARNESS_IMAGE BEETS_HARNESS_MUSIC BEETS_HARNESS_INCOMING BEETS_HARNESS_VAR; do
+    [[ -v $var ]] && preset+=("$var=${!var}")
+  done
+  # shellcheck source=/dev/null
+  source "$file"
+  for var in "${preset[@]}"; do
+    printf -v "${var%%=*}" '%s' "${var#*=}"
+  done
+}
+load_local_env
+
+IMAGE=${BEETS_HARNESS_IMAGE:-localhost/localbrainz-beets}
+MUSIC_DIR=${BEETS_HARNESS_MUSIC:-/mnt/music}
+INCOMING_DIR=${BEETS_HARNESS_INCOMING:-}
+VAR_DIR=${BEETS_HARNESS_VAR:-$ROOT/var/beets}
 
 usage() {
   cat <<'EOF'
@@ -27,36 +46,48 @@ Setup
   build [podman-build args]   Build the image localhost/localbrainz-beets
                               (e.g. `build --no-cache` for a clean rebuild)
 
-Datasets (written to var/beets/, read from the library mounted read-only)
+Datasets (written to var/beets/; the music itself is only ever read)
   prepare-sample [--albums N] [--seed S] [--max-gb G]
-                              Full copies of N albums that carry MusicBrainz
-                              release IDs (default 24 albums, at most 12 GB)
+                              Full copies of N albums of the library that
+                              carry MusicBrainz release IDs (default 24
+                              albums, at most 12 GB)
   prepare-stubs [--limit N] [--seed S] [--workers W] [--force]
                               Metadata-only FLAC stubs of the whole library,
                               or of a deterministic subset of N albums
+  prepare-incoming [--source DIR] [--settle-minutes N]
+                              Manifest of a directory of new music that beets
+                              has not seen, one release per subdirectory, used
+                              in place: which releases are completely there,
+                              their tags, and the edition that an optional
+                              origin.yaml file in the release directory names
 
 Runs (written to var/beets/runs/<run>/)
   import --dataset sample|stubs --variant ids|noids --server HOST[:PORT]
-         [--https] [--ratelimit N] [--limit N] [--seed S] [--only GLOB]
-         [--mode tagonly|full] [--jobs N] [--run-name NAME] [--force]
-         [--set KEY=VALUE] [--keep-library] [--no-preflight]
+  import --dataset incoming [--source DIR] --server HOST[:PORT]
+         [--https] [--ratelimit N] [--full-speed] [--limit N] [--seed S]
+         [--only GLOB] [--mode tagonly|full] [--jobs N] [--run-name NAME]
+         [--force] [--set KEY=VALUE] [--keep-library] [--max-copy-gb G]
+         [--no-preflight]
                               Run `beet import -q` against the given server
   check-server --server HOST[:PORT] [--https] [--dataset D] [--count N]
                               Send the requests beets would send (ID lookup,
                               search) and show status and timing
-  report <run>                Compare a run with the dataset's ground truth;
-                              writes report.json and report.md, prints the
-                              latter
+  report <run>                Compare a run with what is known about its
+                              albums (MusicBrainz IDs in the library's tags,
+                              or origin.yaml for incoming); writes report.json
+                              and report.md, prints the latter
   compare <runA> <runB>       Per-album comparison of two runs of the same
-                              dataset and variant, plus timing ratios
+                              dataset, plus timing ratios
 
 Every command accepts --help. Datasets are deterministic for a given seed
 and all commands can be re-run safely.
 
-Environment
-  BEETS_HARNESS_MUSIC   music library to read (default: /mnt/music)
-  BEETS_HARNESS_VAR     data directory (default: <repository>/var/beets)
-  BEETS_HARNESS_IMAGE   image name (default: localhost/localbrainz-beets)
+Environment (or KEY=VALUE lines in the untracked file beets/local.env)
+  BEETS_HARNESS_MUSIC      music library to read (default: /mnt/music)
+  BEETS_HARNESS_INCOMING   directory of new releases for the incoming dataset
+                           (no default; --source DIR overrides it)
+  BEETS_HARNESS_VAR        data directory (default: <repository>/var/beets)
+  BEETS_HARNESS_IMAGE      image name (default: localhost/localbrainz-beets)
 EOF
 }
 
@@ -87,6 +118,37 @@ ensure_music() {
   [[ -n $first ]] || die "music library $MUSIC_DIR is empty; is it mounted?"
 }
 
+# option_value --name ARGS...: print the value of "--name VALUE" or
+# "--name=VALUE" if it is among ARGS. The arguments themselves are passed on
+# to Python unchanged; this only tells the script what to mount.
+option_value() {
+  local name=$1 prev="" arg
+  shift
+  for arg in "$@"; do
+    if [[ $prev == "$name" ]]; then
+      printf '%s\n' "$arg"
+      return 0
+    fi
+    if [[ $arg == "$name="* ]]; then
+      printf '%s\n' "${arg#*=}"
+      return 0
+    fi
+    prev=$arg
+  done
+  return 1
+}
+
+# Directory of the incoming dataset: --source wins over the environment and
+# local.env. There is deliberately no built-in default.
+incoming_dir() {
+  local dir
+  dir=$(option_value --source "$@") || dir=$INCOMING_DIR
+  [[ -n $dir ]] ||
+    die "no incoming directory configured: pass --source DIR or set BEETS_HARNESS_INCOMING (in the environment or in beets/local.env)"
+  [[ -d $dir ]] || die "incoming directory $dir not found"
+  (cd -- "$dir" && pwd)
+}
+
 # in_container <network> <podman-run options>... -- <cli.py arguments>...
 in_container() {
   local network=$1
@@ -115,6 +177,8 @@ in_container() {
 main() {
   local cmd=${1:-help}
   [[ $# -gt 0 ]] && shift
+  local -a extra=()
+  local incoming dataset
 
   case "$cmd" in
     help | -h | --help)
@@ -133,15 +197,37 @@ main() {
         --volume "$VAR_DIR:/data" \
         -- "$cmd" "$@"
       ;;
+    prepare-incoming)
+      # The releases are mounted read-only and used where they are; the only
+      # thing written is the manifest in var/beets/incoming.
+      ensure_image
+      incoming=$(incoming_dir "$@")
+      mkdir -p "$VAR_DIR"
+      in_container none \
+        --volume "$incoming:/incoming:ro" \
+        --volume "$VAR_DIR:/data" \
+        --env HARNESS_HOST_INCOMING="$incoming" \
+        -- "$cmd" "$@"
+      ;;
     import | check-server)
       # Datasets are read-only here, so no beets configuration can modify
       # them; only var/beets/runs is writable. Host networking reaches a
       # mirror that listens on 127.0.0.1.
       ensure_image
       mkdir -p "$VAR_DIR/runs"
+      dataset=$(option_value --dataset "$@") || dataset=""
+      if [[ $dataset == incoming ]]; then
+        incoming=$(incoming_dir "$@")
+        extra+=(--volume "$incoming:/incoming:ro" --env HARNESS_HOST_INCOMING="$incoming")
+      fi
+      # Optional beets plugins of this repository (import --full-speed).
+      if [[ -d $HERE/plugins ]]; then
+        extra+=(--volume "$HERE/plugins:/plugins:ro")
+      fi
       in_container host \
         --volume "$VAR_DIR:/data:ro" \
         --volume "$VAR_DIR/runs:/data/runs" \
+        "${extra[@]}" \
         -- "$cmd" "$@"
       ;;
     report | compare)

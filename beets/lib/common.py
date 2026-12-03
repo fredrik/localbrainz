@@ -3,7 +3,8 @@
 Container paths (see ../harness for the bind mounts):
 
     /harness   beets/lib of the repository, read-only
-    /music     the real music library, read-only (prepare-* only)
+    /music     the real music library, read-only (prepare-sample, prepare-stubs)
+    /incoming  a directory of new releases, read-only (the incoming dataset)
     /data      var/beets of the repository: datasets and runs
 """
 
@@ -20,11 +21,20 @@ from collections import Counter
 from collections.abc import Iterable, Iterator
 
 MUSIC = "/music"
+INCOMING = "/incoming"
 DATA = "/data"
 RUNS = os.path.join(DATA, "runs")
 
-DATASETS = ("sample", "stubs")
-VARIANTS = ("ids", "noids")
+DATASETS = ("sample", "stubs", "incoming")
+VARIANTS = ("ids", "noids", "asis")
+
+# Tag variants each dataset exists in. `incoming` is used in place and
+# read-only, so it only has its tags as they are.
+DATASET_VARIANTS = {
+    "sample": ("ids", "noids"),
+    "stubs": ("ids", "noids"),
+    "incoming": ("asis",),
+}
 
 # Directory (below /data/<dataset>) that holds each tag variant. The sample's
 # `ids` variant is the untouched full copy, hence "orig".
@@ -32,6 +42,10 @@ VARIANT_DIRS = {
     "sample": {"ids": "orig", "noids": "noids"},
     "stubs": {"ids": "ids", "noids": "noids"},
 }
+
+# Number of path components that name one unit of a dataset: "Artist/Album"
+# in the library's layout, one release directory in `incoming`.
+DATASET_DEPTH = {"sample": 2, "stubs": 2, "incoming": 1}
 
 AUDIO_EXTS = (".flac", ".mp3", ".m4a", ".mp4", ".ogg", ".opus", ".wav", ".aiff", ".aif",
               ".ape", ".wv", ".mpc", ".wma", ".dsf", ".alac")
@@ -53,7 +67,8 @@ def die(msg: str, code: int = 1) -> None:
 
 def host_path(path: str) -> str:
     """The host's name for a container path, for messages meant for people."""
-    for prefix, env in ((DATA, "HARNESS_HOST_DATA"), (MUSIC, "HARNESS_HOST_MUSIC")):
+    for prefix, env in ((DATA, "HARNESS_HOST_DATA"), (MUSIC, "HARNESS_HOST_MUSIC"),
+                        (INCOMING, "HARNESS_HOST_INCOMING")):
         host = os.environ.get(env)
         if host and (path == prefix or path.startswith(prefix + os.sep)):
             return host + path[len(prefix):]
@@ -61,6 +76,8 @@ def host_path(path: str) -> str:
 
 
 def variant_root(dataset: str, variant: str) -> str:
+    if dataset == "incoming":
+        return INCOMING
     return os.path.join(DATA, dataset, VARIANT_DIRS[dataset][variant])
 
 

@@ -1,4 +1,5 @@
-"""report: compare a run with the ground truth of its dataset.
+"""report: compare a run with what is known about its albums: the MusicBrainz
+IDs in the library's tags (sample, stubs), or origin.yaml (incoming).
 
 Writes report.json and report.md into the run directory and prints the
 Markdown. Exit status: 0, or 3 if the run has problems that make its numbers
@@ -13,7 +14,9 @@ import time
 from collections import Counter
 
 import common
+import report_incoming
 import rundata
+from reportlib import code, errors, head, pct, release_line, timing
 
 RESULTS = (
     ("same_release", "imported, same release"),
@@ -21,20 +24,6 @@ RESULTS = (
     ("different_release_group", "imported, different release group"),
     ("different_release_unknown_group", "imported, another release (library has no release group ID)"),
 )
-
-
-def pct(n: int, total: int) -> str:
-    return f"{100 * n / total:.1f}%" if total else ""
-
-
-def code(value) -> str:
-    return f"`{value}`" if value else "(none)"
-
-
-def release_line(artist, album, when, country=None, media=None, label=None, catalognum=None,
-                 disambig=None) -> str:
-    extra = ", ".join(str(x) for x in (when, country, media, label, catalognum, disambig) if x)
-    return f"{artist or '?'} – {album or '?'}" + (f" ({extra})" if extra else "")
 
 
 def classify(chosen: dict, gt: dict) -> str:
@@ -106,6 +95,8 @@ def build(run: rundata.Run) -> dict:
                 row["mbid_redirect"] = (row["result"] != "same_release" and o["id_lookup"]
                                         and o["searches"] == 0
                                         and gt["mb_albumid"] in o["lookups"])
+        if run.dataset == "incoming":
+            row.update(report_incoming.rows(o, gt or {}))
         albums.append(row)
 
     def count(rows, **conds) -> int:
@@ -139,8 +130,11 @@ def build(run: rundata.Run) -> dict:
             "attempted": len(albums),
             "tracks": run.meta.get("track_count"),
             "imported": count(albums, status="imported"),
+            "partial": count(albums, status="partial"),
             "skipped": count(albums, status="skipped"),
             "errored": count(albums, status="errored"),
+            "incoming": (report_incoming.summary(albums, int((run.meta.get("started") or "0")[:4] or 0))
+                         if run.dataset == "incoming" else None),
             "with_ground_truth": {
                 "attempted": len(gt_rows),
                 "imported": len(clean),
@@ -177,10 +171,6 @@ def build(run: rundata.Run) -> dict:
 
 
 # --- Markdown ----------------------------------------------------------------------
-
-def _secs(value) -> str:
-    return "-" if value is None else f"{value:.3f}s"
-
 
 def _album_block(r: dict, show_candidates: bool) -> list[str]:
     gt, chosen = r["ground_truth"], r["chosen"]
@@ -227,32 +217,15 @@ def _album_block(r: dict, show_candidates: bool) -> list[str]:
                     + (f" ({penalties})" if penalties else "") + mark)
         if r["has_ground_truth"] and not r["ground_truth_rank"] and r["candidates"]:
             lines.append("  - the library's release was not among the candidates")
-    for err in r["errors"][:3]:
-        lines.append(f"  - error: {err[:300]}{'…' if len(err) > 300 else ''}")
-    if len(r["errors"]) > 3:
-        lines.append(f"  - and {len(r['errors']) - 3} more errors (see report.json)")
-    return lines
+    return lines + errors(r["errors"])
 
 
 def render(rep: dict, brief: bool = False) -> str:
-    s, t, h = rep["summary"], rep["timing"], rep["http"]
+    if rep["dataset"] == "incoming":
+        return report_incoming.render(rep, brief)
+    s = rep["summary"]
     gt, nogt = s["with_ground_truth"], s["without_ground_truth"]
-    resolved = rep["beets_resolved"] or {}
-    out = [f"# beets run `{rep['run']}`", ""]
-    out += ["| | |", "|---|---|",
-            f"| dataset | {rep['dataset']} / {rep['variant']}, mode {rep['mode']} |",
-            f"| server | {rep['server']} |",
-            f"| beets | {rep['beets_version']}, API root as beets resolved it: "
-            f"{resolved.get('api_root', 'unknown')}, "
-            f"{resolved.get('requests_per_second', '?')} requests/second configured |",
-            f"| started | {rep['started']} ({rep['jobs']} beets process"
-            f"{'es' if rep['jobs'] != 1 else ''}) |",
-            f"| status | {rep['status']} |", ""]
-
-    if rep["problems"]:
-        out += ["## Problems", "",
-                "The numbers below are not trustworthy until these are understood:", ""]
-        out += [f"- {p}" for p in rep["problems"]] + [""]
+    out = head(rep)
 
     n = s["attempted"]
     out += ["## Outcome", "", "| | albums | share |", "|---|---:|---:|",
@@ -293,28 +266,7 @@ def render(rep: dict, brief: bool = False) -> str:
         out += [f"{s['releases_chosen_for_several_directories']} releases were chosen for more "
                 "than one directory.", ""]
 
-    lat = h["latency"]
-    out += ["## Timing", "", "| | |", "|---|---|",
-            f"| wall time | {common.human_seconds(t['wall_seconds'])} |",
-            f"| albums per minute | {t['albums_per_minute']} |",
-            f"| lookup time per album (median / p95 / max) | "
-            f"{_secs(t['lookup_seconds'].get('median'))} / {_secs(t['lookup_seconds'].get('p95'))} / "
-            f"{_secs(t['lookup_seconds'].get('max'))} |",
-            f"| HTTP requests | {h['requests']} ({t['requests_per_album']} per album), "
-            f"{h['failures']} failed, {h['not_found']} answered 404, {h['retried']} needed retries |",
-            f"| request time (median / p95 / max) | {_secs(lat.get('median'))} / "
-            f"{_secs(lat.get('p95'))} / {_secs(lat.get('max'))} |",
-            f"| total time in requests | {common.human_seconds(lat.get('total') or 0)} |",
-            f"| total time waiting in beets' rate limiters | "
-            f"{common.human_seconds(h['rate_limit_wait_seconds'])} |",
-            f"| response bytes | {common.human_bytes(h['bytes'])} |", ""]
-    out += ["## Requests", "", f"Hosts contacted: {', '.join(h['hosts']) or 'none'}", "",
-            "| requests | statuses | median | p95 | max | request |", "|---:|---|---:|---:|---:|---|"]
-    for e in h["endpoints"]:
-        statuses = ", ".join(f"{k}: {v}" for k, v in sorted(e["statuses"].items()))
-        out.append(f"| {e['count']} | {statuses} | {_secs(e.get('median'))} | {_secs(e.get('p95'))} "
-                   f"| {_secs(e.get('max'))} | `{e['endpoint']}` |")
-    out.append("")
+    out += timing(rep)
     if brief:
         return "\n".join(out)
 

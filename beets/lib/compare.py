@@ -13,7 +13,7 @@ import time
 
 import common
 import rundata
-from report import code, pct, release_line
+from reportlib import code, pct, release_line
 
 VERDICTS = (
     ("same_release", "both imported, same release"),
@@ -29,11 +29,14 @@ VERDICTS = (
 def verdict(a: dict, b: dict) -> str:
     if "errored" in (a["status"], b["status"]):
         return "errored"
-    if a["status"] == b["status"] == "skipped":
+    # The comparison is about the largest album beets found in the directory;
+    # that one was imported if a release was chosen for it.
+    got_a, got_b = bool(a["chosen"]), bool(b["chosen"])
+    if not got_a and not got_b:
         return "both_skipped"
-    if a["status"] == "imported" and b["status"] == "skipped":
+    if got_a and not got_b:
         return "imported_only_in_a"
-    if a["status"] == "skipped" and b["status"] == "imported":
+    if got_b and not got_a:
         return "imported_only_in_b"
     ca, cb = a["chosen"], b["chosen"]
     if ca["mb_albumid"] == cb["mb_albumid"]:
@@ -56,7 +59,7 @@ def ratio(x, y) -> float | None:
 
 
 def describe(o: dict) -> str:
-    if o["status"] != "imported" or not o["chosen"]:
+    if not o["chosen"]:
         text = f"{o['status']}" + (f": {o['detail']}" if o["detail"] else "")
         if o["candidates"]:
             best = o["candidates"][0]

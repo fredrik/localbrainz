@@ -17,6 +17,13 @@ the directory given by `lbtrace.dir`:
 The HTTP records come from wrapping requests.Session.request and
 requests.adapters.HTTPAdapter.send; both wrappers only measure and then
 call the original.
+
+Every record carries `toppath`, the directory that was given to `beet import`
+and that the task was found in, so that a result can be traced back to its
+dataset entry even when beets splits one directory into several albums or
+merges several disc directories into one. For each MusicBrainz release beets
+parses, all labels, catalogue numbers and medium formats are kept as well,
+because beets' own candidate only holds the first label.
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from urllib.parse import urlencode
@@ -64,8 +72,10 @@ class LBTracePlugin(BeetsPlugin):
         self._lock = threading.Lock()
         self._local = threading.local()
         self._current: str | None = None  # album whose lookup is running
+        self._current_top: str | None = None  # and the directory it was found in
         self._lookup_thread: int | None = None
         self._starts: dict[str, float] = {}
+        self._releases: dict[str, dict] = {}  # release MBID -> facts beets drops
         self._counts = {"choice": 0, "imported": 0, "http": 0, "http_errors": 0, "log_errors": 0}
         self._tasks_fh = self._http_fh = None
 
@@ -84,6 +94,7 @@ class LBTracePlugin(BeetsPlugin):
         self.register_listener("import_task_choice", self.on_task_choice)
         self.register_listener("import_task_files", self.on_task_files)
         self.register_listener("import", self.on_import_end)
+        self.register_listener("mb_album_extract", self.on_album_extract)
 
     # --- output ------------------------------------------------------------
 
@@ -119,6 +130,7 @@ class LBTracePlugin(BeetsPlugin):
             rec = {
                 "ts": round(time.time(), 3),
                 "task": plugin._current,
+                "toppath": plugin._current_top,
                 "method": str(method).upper(),
                 "url": None,
                 "status": None,
@@ -212,6 +224,7 @@ class LBTracePlugin(BeetsPlugin):
             "level": record.levelname,
             "logger": record.name,
             "task": self._current if during_lookup else None,
+            "toppath": self._current_top if during_lookup else None,
             "thread": thread.name,
             "message": record.getMessage()[:2000],
         })
@@ -223,7 +236,26 @@ class LBTracePlugin(BeetsPlugin):
         return "; ".join(_path(p) for p in task.paths)
 
     @staticmethod
-    def _candidate(match) -> dict:
+    def _top(task) -> str | None:
+        top = getattr(task, "toppath", None)
+        return _path(top) if top else None
+
+    def on_album_extract(self, data) -> None:
+        # beets sends this for every MusicBrainz release it turns into a
+        # candidate, and merges whatever a listener returns into it: return
+        # nothing.
+        self._guard("mb_album_extract", self._album_extract, data)
+
+    def _album_extract(self, release) -> None:
+        infos = release.get("label_info") or []
+        self._releases[release["id"]] = {
+            "labels": [i["label"]["name"] for i in infos if i.get("label")],
+            "catalognums": [i["catalog_number"] for i in infos if i.get("catalog_number")],
+            "barcode": release.get("barcode") or None,
+            "formats": [m.get("format") for m in release.get("media") or [] if m.get("format")],
+        }
+
+    def _candidate(self, match) -> dict:
         info, dist = match.info, match.distance
         out = {
             "album_id": info.get("album_id"),
@@ -231,6 +263,7 @@ class LBTracePlugin(BeetsPlugin):
             "artist": info.get("artist"),
             "album": info.get("album"),
             "year": info.get("year"),
+            "original_year": info.get("original_year"),
             "country": info.get("country"),
             "media": info.get("media"),
             "mediums": info.get("mediums"),
@@ -244,6 +277,7 @@ class LBTracePlugin(BeetsPlugin):
             "distance": round(float(dist), 6),
             "penalties": {k: round(float(v), 6) for k, v in dist.items()},
         }
+        out.update(self._releases.get(info.get("album_id"), {}))
         mapping = getattr(match, "mapping", None)
         if mapping is not None:
             out["matched_items"] = len(mapping)
@@ -283,7 +317,7 @@ class LBTracePlugin(BeetsPlugin):
         key = self._key(task)
         self._lookup_thread = threading.get_ident()
         self._starts[key] = time.monotonic()
-        self._current = key
+        self._current, self._current_top = key, self._top(task)
 
     def on_task_choice(self, session, task) -> None:
         self._guard("import_task_choice", self._task_choice, task)
@@ -297,6 +331,7 @@ class LBTracePlugin(BeetsPlugin):
         self._event({
             "event": "choice",
             "task": key,
+            "toppath": self._top(task),
             "paths": [_path(p) for p in task.paths],
             "is_album": bool(task.is_album),
             "n_items": len(task.items),
@@ -324,6 +359,7 @@ class LBTracePlugin(BeetsPlugin):
         record = {
             "event": "imported",
             "task": self._key(task),
+            "toppath": self._top(task),
             "paths": [_path(p) for p in task.paths],
             "is_album": bool(task.is_album),
             "choice": getattr(task.choice_flag, "name", str(task.choice_flag)),
@@ -355,4 +391,13 @@ class LBTracePlugin(BeetsPlugin):
         self._event(record)
 
     def on_import_end(self, lib, paths) -> None:
-        self._guard("import", lambda: self._event({"event": "end", **self._counts}))
+        self._guard("import", self._import_end)
+
+    def _import_end(self) -> None:
+        record = {"event": "end", **self._counts}
+        # With import.reflink the harness' stand-in for the `reflink` package
+        # counts how many files were cloned and how many beets had to copy.
+        shim = sys.modules.get("reflink")
+        if shim is not None and hasattr(shim, "cloned"):
+            record["reflink"] = {"cloned": shim.cloned, "copied_instead": shim.failed}
+        self._event(record)

@@ -93,7 +93,8 @@ class Run:
         self.dataset = self.meta["dataset"]
         self.variant = self.meta["variant"]
         self.source_root = common.variant_root(self.dataset, self.variant)
-        self.shards = [os.path.normpath(os.path.join(self.dir, s["dir"]))
+        self.depth = common.DATASET_DEPTH[self.dataset]
+        self.shards =[os.path.normpath(os.path.join(self.dir, s["dir"]))
                        for s in self.meta.get("shards", [])] or [self.dir]
         self.tasks: list[dict] = []
         self.http: list[dict] = []
@@ -120,12 +121,14 @@ class Run:
                 or common.read_jsonl(common.manifest_path(self.dataset)))
 
     def rel(self, container_path: str | None) -> str | None:
-        """ "/data/stubs/noids/Artist/Album[/file]" -> "Artist/Album"."""
+        """The dataset entry a path lies in: "/data/stubs/noids/Artist/Album/x"
+        -> "Artist/Album"; for `incoming`, "/incoming/Release/Disc 1" ->
+        "Release"."""
         prefix = self.source_root + "/"
         if not container_path or not container_path.startswith(prefix):
             return None
         parts = container_path[len(prefix):].split("/")
-        return "/".join(parts[:2]) if len(parts) >= 2 else None
+        return "/".join(parts[:self.depth]) if len(parts) >= self.depth else None
 
     def _read_import_log(self, path: str) -> None:
         if not os.path.exists(path):
@@ -145,136 +148,193 @@ class Run:
 
     # --- per-album outcomes --------------------------------------------------
 
+    def unit(self, record: dict) -> str | None:
+        """Dataset entry a tasks.jsonl or http.jsonl record belongs to."""
+        return (self.rel(record.get("toppath"))
+                or self.rel((record.get("paths") or [None])[0])
+                or self.rel(record.get("task")))
+
+    def _task_outcome(self, key: str, choice: dict | None, imp: dict | None,
+                      library: dict) -> dict:
+        """What became of one beets task: an album beets found in a directory."""
+        match = (choice or {}).get("match") or {}
+        sub = {
+            "task": key,
+            "paths": (choice or imp or {}).get("paths", []),
+            "status": None,
+            "detail": "",
+            "choice": choice.get("choice") if choice else None,
+            "rec": choice.get("rec") if choice else None,
+            "lookup_seconds": choice.get("lookup_seconds") if choice else None,
+            "n_items": (choice or imp or {}).get("n_items"),
+            "n_candidates": choice.get("n_candidates") if choice else None,
+            "candidates": choice.get("candidates", []) if choice else [],
+            "tags": (choice or {}).get("source") or {},
+            "id_lookup": bool(choice and choice["source"].get("mb_albumid")
+                              and choice["source"].get("id_consensus")),
+            "chosen": None,
+            "items": imp.get("items", []) if imp else [],
+            "shard": (imp or choice or {}).get("shard", 0),
+            "album_id": imp.get("album_id") if imp else None,
+        }
+        if imp:
+            row = library.get((sub["shard"], sub["album_id"])) or {}
+            sub["chosen"] = {
+                "mb_albumid": row.get("mb_albumid") or imp.get("mb_albumid"),
+                "mb_releasegroupid": row.get("mb_releasegroupid") or imp.get("mb_releasegroupid"),
+                "albumartist": row.get("albumartist") or imp.get("albumartist"),
+                "album": row.get("album") or imp.get("album"),
+                "year": row.get("year") or imp.get("year"),
+                "item_count": row.get("item_count", imp.get("n_items")),
+                "in_library_dump": bool(row),
+                "distance": match.get("distance"),
+                "penalties": match.get("penalties"),
+                "release_tracks": match.get("tracks"),
+                **{k: match.get(k) for k in ("original_year", "country", "media", "label",
+                                             "catalognum", "albumdisambig", "labels",
+                                             "catalognums", "barcode", "formats")},
+            }
+            sub["status"] = "imported"
+            sub["detail"] = "as-is, no match applied" if sub["choice"] == "ASIS" else ""
+        elif sub["choice"] == "SKIP":
+            sub["status"] = "skipped"
+            if not sub["n_candidates"]:
+                sub["detail"] = "no candidates found"
+            else:
+                best = sub["candidates"][0]
+                sub["detail"] = (f"no strong recommendation (rec={sub['rec']}, "
+                                 f"best distance {best['distance']:.3f})")
+        else:
+            sub["status"] = "lost"
+            sub["detail"] = f"decision was {sub['choice']} but the album never reached the library"
+        return sub
+
     def outcomes(self) -> dict[str, dict]:
-        """One outcome dict per attempted album, keyed by "Artist/Album"."""
-        choices: dict[str, dict] = {}
-        imported: dict[str, dict] = {}
+        """One outcome per attempted dataset entry, keyed by its path.
+
+        beets normally makes one album (task) out of one directory, but it may
+        find several; `tasks` holds every one of them, and the top-level
+        fields describe the one with the most files."""
+        units: dict[str, dict[str, dict]] = defaultdict(dict)
         logs: dict[str, list[dict]] = defaultdict(list)
         for ev in self.tasks:
             kind = ev.get("event")
             if kind in ("choice", "imported"):
-                rel = self.rel((ev.get("paths") or [None])[0])
+                rel = self.unit(ev)
                 if rel is not None:
-                    (choices if kind == "choice" else imported)[rel] = ev
+                    units[rel].setdefault(ev.get("task") or "", {})[kind] = ev
             elif kind == "log" and ev.get("level") in ("ERROR", "CRITICAL"):
-                rel = self.rel(ev.get("task"))
+                rel = self.unit(ev)
                 if rel is not None:
                     logs[rel].append(ev)
         http: dict[str, list[dict]] = defaultdict(list)
         for rec in self.http:
-            rel = self.rel(rec.get("task"))
+            rel = self.unit(rec)
             if rel is not None:
                 http[rel].append(rec)
         library = {(row.get("shard", 0), row["id"]): row for row in self.albums}
-        by_source = {row["source"]: row for row in self.albums if row.get("source")}
+        by_source: dict[str, list[dict]] = defaultdict(list)
+        for row in self.albums:
+            if row.get("source"):
+                by_source[row["source"]].append(row)
 
         out = {}
         for rel in self.meta["albums"]:
-            choice, imp = choices.get(rel), imported.get(rel)
-            if imp is None and rel in by_source:
-                # The observer has no record, but the library holds items whose
-                # paths are inside this directory: it was imported.
-                row = by_source[rel]
-                imp = {"shard": row.get("shard", 0), "album_id": row["id"], "items": [],
-                       "n_items": row["item_count"], "from_dump_only": True}
+            subs = [self._task_outcome(key, t.get("choice"), t.get("imported"), library)
+                    for key, t in units.get(rel, {}).items()]
             reqs = http.get(rel, [])
             failures = [r for r in reqs if is_http_failure(r)]
-            searches = [r for r in reqs if urlsplit(r.get("url") or "").path.endswith("/ws/2/release")]
-            lookups = [m.group(0) for r in reqs
-                       for m in [MBID_IN_PATH.search(urlsplit(r.get("url") or "").path)] if m]
+            errors = [f"{r.get('method')} {r.get('url')} -> "
+                      f"{r.get('error') or 'HTTP ' + str(r.get('status'))}" for r in failures]
+            errors += [ev["message"] for ev in logs.get(rel, [])]
+
+            # Second opinion on where albums came from: when beets does not copy,
+            # the library stores the source paths themselves.
+            seen = {(s["shard"], s["album_id"]) for s in subs if s["album_id"] is not None}
+            dumped = {(row.get("shard", 0), row["id"]): row for row in by_source.get(rel, [])}
+            for ident, row in dumped.items():
+                if ident not in seen:
+                    # No observer record, but the library holds an album whose
+                    # files are inside this directory: it was imported.
+                    subs.append(self._task_outcome("", None, {
+                        "shard": ident[0], "album_id": ident[1], "items": [],
+                        "n_items": row["item_count"], "paths": []}, library))
+            if self.meta.get("mode") == "tagonly" and seen - set(dumped):
+                errors.append("the observer saw an album imported from this directory that "
+                              "the library dump does not have")
+            for sub in subs:
+                if sub["status"] == "lost":
+                    errors.append(sub["detail"])
+
+            main = max(subs, key=lambda s: s["n_items"] or 0) if subs else None
+            statuses = {s["status"] for s in subs}
+            n_imported = sum(1 for s in subs if s["status"] == "imported")
+            verbs = self.import_log.get(rel, [])
             o = {
                 "path": rel,
                 "status": None,
                 "detail": "",
-                "choice": choice.get("choice") if choice else None,
-                "rec": choice.get("rec") if choice else None,
-                "lookup_seconds": choice.get("lookup_seconds") if choice else None,
-                "n_candidates": choice.get("n_candidates") if choice else None,
-                "candidates": choice.get("candidates", []) if choice else [],
-                "id_lookup": bool(choice and choice["source"].get("mb_albumid")
-                                  and choice["source"].get("id_consensus")),
-                "chosen": None,
-                "items": imp.get("items", []) if imp else [],
+                "tasks": subs,
+                "choice": main["choice"] if main else None,
+                "rec": main["rec"] if main else None,
+                "lookup_seconds": (round(sum(s["lookup_seconds"] or 0 for s in subs), 4)
+                                   if any(s["lookup_seconds"] is not None for s in subs) else None),
+                "n_candidates": main["n_candidates"] if main else None,
+                "candidates": main["candidates"] if main else [],
+                "id_lookup": main["id_lookup"] if main else False,
+                "chosen": main["chosen"] if main else None,
+                "items": [item for s in subs for item in s["items"]],
                 "http_requests": len(reqs),
                 "http_failures": len(failures),
                 "http_seconds": round(sum(r.get("net") or 0 for r in reqs), 3),
-                "searches": len(searches),
-                "lookups": lookups,
-                "errors": [f"{r.get('method')} {r.get('url')} -> "
-                           f"{r.get('error') or 'HTTP ' + str(r.get('status'))}"
-                           for r in failures] + [ev["message"] for ev in logs.get(rel, [])],
-                "import_log": self.import_log.get(rel, []),
+                "searches": sum(1 for r in reqs
+                                if urlsplit(r.get("url") or "").path.endswith("/ws/2/release")),
+                "lookups": [m.group(0) for r in reqs
+                            for m in [MBID_IN_PATH.search(urlsplit(r.get("url") or "").path)] if m],
+                "errors": errors,
+                "import_log": verbs,
             }
-            if imp:
-                row = library.get((imp.get("shard", 0), imp.get("album_id"))) or {}
-                match = (choice or {}).get("match") or {}
-                o["chosen"] = {
-                    "mb_albumid": row.get("mb_albumid") or imp.get("mb_albumid"),
-                    "mb_releasegroupid": row.get("mb_releasegroupid") or imp.get("mb_releasegroupid"),
-                    "albumartist": row.get("albumartist") or imp.get("albumartist"),
-                    "album": row.get("album") or imp.get("album"),
-                    "year": row.get("year") or imp.get("year"),
-                    "item_count": row.get("item_count", imp.get("n_items")),
-                    "country": match.get("country"),
-                    "media": match.get("media"),
-                    "label": match.get("label"),
-                    "catalognum": match.get("catalognum"),
-                    "albumdisambig": match.get("albumdisambig"),
-                    "distance": match.get("distance"),
-                    "penalties": match.get("penalties"),
-                    "release_tracks": match.get("tracks"),
-                    "in_library_dump": bool(row),
-                }
-                # Second opinion on where the album came from: in tagonly mode
-                # the library stores the source paths themselves.
-                dumped = by_source.get(rel)
-                if dumped is not None and (dumped["id"], dumped.get("shard", 0)) != (
-                        imp.get("album_id"), imp.get("shard", 0)):
-                    o["errors"].append("observer and library dump disagree about the source "
-                                       "directory of this album")
-                elif self.meta.get("mode") == "tagonly" and dumped is None:
-                    o["errors"].append("the observer saw this album imported but the library "
-                                       "dump has no album with items from this directory")
-
-            if choice is None and imp is None:
+            if not subs:
                 o["status"] = "errored"
                 o["detail"] = "beets never reached a decision for this directory"
                 # e.g. "No files imported from <directory>"
                 album_dir = os.path.join(self.source_root, rel)
                 o["errors"] += [ev["message"] for ev in self.tasks
                                 if ev.get("event") == "log" and album_dir in ev.get("message", "")][:3]
-            elif o["errors"]:
+            elif errors:
                 o["status"] = "errored"
                 o["detail"] = (f"{len(failures)} of {len(reqs)} HTTP requests failed" if failures
                                else "beets logged an error while looking this album up")
-                if imp is not None:
+                if n_imported:
                     o["detail"] += "; beets imported it anyway"
-                elif o["choice"] == "SKIP":
+                elif statuses == {"skipped"}:
                     o["detail"] += "; beets skipped it"
-                o["imported_despite_errors"] = imp is not None
-            elif imp is not None:
+                o["imported_despite_errors"] = bool(n_imported)
+            elif statuses == {"imported"}:
                 o["status"] = "imported"
-                o["detail"] = "as-is, no match applied" if o["choice"] == "ASIS" else ""
-            elif o["choice"] == "SKIP" or "duplicate-skip" in o["import_log"]:
+                o["detail"] = (main["detail"] if len(subs) == 1
+                               else f"beets found {len(subs)} albums in this directory")
+            elif statuses == {"skipped"}:
                 o["status"] = "skipped"
-                if "duplicate-skip" in o["import_log"]:
-                    o["detail"] = "duplicate of an album imported earlier in the run"
-                elif not o["n_candidates"]:
-                    o["detail"] = "no candidates found"
-                else:
-                    best = o["candidates"][0]
-                    o["detail"] = (f"no strong recommendation (rec={o['rec']}, "
-                                   f"best distance {best['distance']:.3f})")
+                o["detail"] = ("duplicate of an album imported earlier in the run"
+                               if "duplicate-skip" in verbs else main["detail"])
+                if len(subs) > 1:
+                    o["detail"] += f" (largest of {len(subs)} albums beets found in this directory)"
             else:
-                o["status"] = "errored"
-                o["detail"] = f"decision was {o['choice']} but the album never reached the library"
+                o["status"] = "partial"
+                o["detail"] = (f"{n_imported} of the {len(subs)} albums beets found in this "
+                               "directory were imported")
             out[rel] = o
         return out
 
     # --- run-level facts -----------------------------------------------------
 
+    def begins(self) -> list[dict]:
+        """The "begin" record of every beets process of the run."""
+        return [ev for ev in self.tasks if ev.get("event") == "begin"]
+
     def begin(self) -> dict:
-        return next((ev for ev in self.tasks if ev.get("event") == "begin"), {})
+        return next(iter(self.begins()), {})
 
     def unattributed_errors(self) -> list[str]:
         return [ev["message"] for ev in self.tasks

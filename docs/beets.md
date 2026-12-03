@@ -129,7 +129,48 @@ Getting that public run at all took five attempts: musicbrainz.org answered
 
 ### Fresh downloads
 
-*Pending: the run over fresh, untagged downloads is in progress.*
+The representative test: 426 complete, freshly downloaded releases (4975
+tracks, 127 GiB; FLAC, MP3 and AAC) that beets had never seen, read in place
+and read-only, tags exactly as downloaded. One beets process with the
+`localbrainz` plugin:
+
+| | |
+| --- | --- |
+| Imported by quiet mode | 345 of 426 (81.0%) |
+| Skipped | 81 |
+| Failed requests | 0 of 2526 |
+| Wall time | 2 min 24 s |
+
+There are no MusicBrainz IDs to check against, but most releases come with an
+`origin.yaml` sidecar naming the edition. For the 337 imported releases that
+have one, beets' choice agrees on the label for 91.4%, on the original year
+for 97.9%, on the edition year for 89.2%, on the media for 74.1% and on the
+catalogue number for 65.5%. In other words beets finds the right album and
+often another edition of it: the tags carry no catalogue number or media, so
+it cannot tell editions apart. The largest single group is a CD rip matched to
+the digital release.
+
+Of the skipped releases, every one had candidates and 31 had a best candidate
+with a distance below 0.10, which an interactive user would probably accept.
+Releases from 2026 were imported at 77.6%, those from 2025 at 91.0%: the
+mirror's age (one day) is not what holds matches back.
+
+A separate run with `copy` and `write` on eight releases confirmed the real
+workflow from a read-only source: copies made as btrfs reflinks, MusicBrainz
+IDs written to the copies, sources unchanged.
+
+### Effect of the plugin
+
+| | Without | With `localbrainz` |
+| --- | --- | --- |
+| 100 albums searched, one beets process | 150.7 s | 31.8 s (4.7 times faster) |
+| Time per album, median | 1.50 s | 0.27 s |
+| 2320 albums searched, eight processes | 442 s | 126 s |
+| Failed requests | 0 | 0 |
+
+Every album ended the same way with and without the plugin. Under the
+eight-process load the mirror served 110 requests per second with a median of
+52 ms.
 
 ## Limits of the mirror for tagging
 

@@ -3,11 +3,12 @@
 Usage (inside the container, BEETSDIR pointing at the directory that holds
 the run's config.yaml and library.db):
 
-    python /harness/dump_library.py <source-root> <shard-index> <output.jsonl>
+    python /harness/dump_library.py <source-root> <shard-index> <output.jsonl> <depth>
 
 One object per album: the fields of `beet ls -a` the harness cares about, the
 number of items, and every item with its path and MusicBrainz IDs. `source`
-is the dataset directory ("Artist/Album") the items came from when that can
+is the dataset entry the items came from (the first <depth> path components
+below <source-root>: "Artist/Album", or one release directory) when that can
 be read off the item paths, which is the case when beets did not copy them.
 """
 
@@ -20,6 +21,7 @@ import sys
 
 def main(argv: list[str]) -> int:
     source_root, shard, output = argv[0].rstrip("/") + "/", int(argv[1]), argv[2]
+    depth = int(argv[3]) if len(argv) > 3 else 2
 
     from beets import config
     from beets.library import Library
@@ -31,7 +33,7 @@ def main(argv: list[str]) -> int:
     for album in lib.albums():
         items = sorted(album.items(), key=lambda i: (i.disc or 0, i.track or 0, i.path))
         paths = [os.fsdecode(i.path) for i in items]
-        sources = {"/".join(p[len(source_root):].split("/")[:2])
+        sources = {"/".join(p[len(source_root):].split("/")[:depth])
                    for p in paths if p.startswith(source_root)}
         rows.append({
             "shard": shard,
