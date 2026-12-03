@@ -38,10 +38,10 @@ as the only search registry, for this project's commands only.
 
 ## 4. Publish the web server on 127.0.0.1 only
 
-Upstream publishes port 5000 on all interfaces. This machine has a LAN
-address, a Wi-Fi address with a global IPv6 prefix and a Tailscale address;
-the mirror is an unauthenticated web application and nothing in the request
-said it should be reachable from elsewhere. The default is therefore
+Upstream publishes port 5000 on all interfaces. A desktop machine has several
+of those, some of them reachable from far away; the mirror is an
+unauthenticated web application and nothing in the request said it should be
+reachable from elsewhere. The default is therefore
 loopback-only (`MUSICBRAINZ_DOCKER_HOST_IPADDRCOL=127.0.0.1:`).
 [operations.md](operations.md#expose-the-mirror-on-the-lan) describes how to
 open it up, which is a one-line change.
@@ -90,9 +90,9 @@ checkpoint is forced.
 The data lives in podman named volumes under
 `~/.local/share/containers/storage/volumes/` (btrfs, zstd compression).
 Disabling copy-on-write for the PostgreSQL volume would avoid some
-fragmentation but also turns off btrfs checksums and compression. This
-machine has a history of memory-induced corruption during large downloads,
-so the checksums are worth more than the write pattern. PostgreSQL 18 also
+fragmentation but also turns off btrfs checksums and compression. With close
+to 300 GB downloaded and stored, protection against silent corruption is
+worth more than the write pattern. PostgreSQL 18 also
 has its own data checksums on by default.
 
 ## 9. Replication switches itself on when a token exists

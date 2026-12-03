@@ -63,7 +63,7 @@ Needs podman, podman-compose, curl, jq, about 280 GB of disk during setup
 (200 GB afterwards) and 8 GB of free memory.
 
 ```bash
-git clone --recurse-submodules <this repository> && cd localbrainz
+git clone --recurse-submodules https://github.com/fredrik/localbrainz && cd localbrainz
 ./mb bootstrap          # build, download, import, restore indexes, start, test
 ./mb prune-dumps        # afterwards: delete the 77 GB of downloads
 ```

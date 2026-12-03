@@ -50,10 +50,15 @@ podman run --rm -v "$PWD:/mnt:ro" -w /mnt docker.io/koalaman/shellcheck:stable \
   and do not send made-up tokens to metabrainz.org. See decisions 6 and 9.
 - Do not install or enable the systemd unit, change firewall rules or enable
   lingering without being asked: those are the user's calls (decision 15).
-- `/mnt/music` and `~/whatbox` are the user's music: read-only, always. Mount
-  them `:ro`; test output goes to `var/`.
-- `/tmp` on this machine is a RAM-backed tmpfs. Nothing large goes there; use
-  `var/` (gitignored).
+- The user's music directories (the library and the incoming downloads; see
+  `CLAUDE.local.md` on the machine) are read-only, always. Mount them `:ro`;
+  test output goes to `var/`.
+- Nothing large goes to `/tmp`, which may be a RAM-backed tmpfs; use `var/`
+  (gitignored).
+- This repository is public. Machine-specific facts (host names, addresses,
+  local paths outside the repository, names of the user's files) belong in
+  untracked files (`CLAUDE.local.md`, `local.env`, `var/`), not in tracked
+  ones.
 - Machine-local settings go in `local.env`, secrets in `secrets/`, runtime
   data in `var/`. All three are gitignored.
 - When you decide something, add it to `docs/decisions.md`. When you measure

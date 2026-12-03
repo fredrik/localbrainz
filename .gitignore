@@ -1,5 +1,9 @@
 # Machine-local settings (same syntax as conf/defaults.env)
 /local.env
+/beets/local.env
+
+# Machine-specific notes for coding agents
+/CLAUDE.local.md
 
 # Secrets: MetaBrainz replication access token
 /secrets/

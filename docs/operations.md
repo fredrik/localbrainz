@@ -174,14 +174,14 @@ By default only this machine can reach the mirror. To let another host use it
 
 ```bash
 # local.env
-MUSICBRAINZ_DOCKER_HOST_IPADDRCOL=       # empty: all IPv4 interfaces; or one address followed by a colon, e.g. 10.9.8.198:
+MUSICBRAINZ_DOCKER_HOST_IPADDRCOL=       # empty: all IPv4 interfaces; or one address followed by a colon, e.g. 192.168.1.10:
 ```
 
-then `./mb up`, and allow the port through the firewall (ufw is active on
-this machine) for the clients that need it, for example:
+then `./mb up`, and allow the port through the host firewall for the clients
+that need it, for example with ufw:
 
 ```bash
-sudo ufw allow from 10.9.8.0/24 to any port 5000 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 5000 proto tcp
 ```
 
 beets on the other host then uses `host: <this machine>:5000`.

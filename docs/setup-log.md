@@ -1,7 +1,7 @@
 # Setup log
 
-What the first setup on this machine (cyberdeck, 3 December 2026) actually
-did. Times are UTC.
+What the first setup (3 December 2026, on a desktop machine) actually did.
+Times are UTC.
 
 ## Versions
 
