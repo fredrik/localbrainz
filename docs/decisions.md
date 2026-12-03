@@ -94,3 +94,92 @@ fragmentation but also turns off btrfs checksums and compression. This
 machine has a history of memory-induced corruption during large downloads,
 so the checksums are worth more than the write pattern. PostgreSQL 18 also
 has its own data checksums on by default.
+
+## 9. Replication switches itself on when a token exists
+
+Replication needs a MetaBrainz access token, which only the account holder
+can create. Everything else is in place: `./mb` adds upstream's
+`replication-token.yml` and `replication-cron.yml` to the compose file list
+when `secrets/metabrainz_access_token` exists, and leaves them out otherwise,
+so there is no half-configured state in which a cron job fails every hour.
+
+The schedule is hourly at a quarter past (`conf/replication.cron`) instead of
+upstream's once a day: MetaBrainz publishes a packet every hour, shortly after
+the hour, and beets users care about recent releases.
+
+## 10. Live indexing is always on
+
+Upstream treats keeping the search indexes current as a separate, optional
+step ("live indexing", labelled experimental). Here the indexer always runs in
+that mode and `./mb bootstrap` installs its schema and trigger right after the
+import. Without replication it idles; with replication, search results follow
+the database without anyone having to remember a second switch.
+
+The known weak spots (rows that fail four times stay queued and are skipped;
+very large cascades exceed `index_limit`) are visible in `./mb status` as
+"failing" rows, and `./mb reindex` is the remedy. See
+[operations.md](operations.md#search-indexes).
+
+## 11. Make Solr and the web server stop when asked
+
+Found by timing `./mb stop`, which took 134 seconds. Upstream's Solr image
+declares its command in shell form, so `/bin/sh` is PID 1 and never forwards
+SIGTERM: Solr was killed when the grace period expired, and then needed 37
+seconds of recovery at the next start. `compose/localbrainz.yml` repeats the
+command in exec form, which lets Solr's own scripts put `tini` in front of the
+JVM. The web server's `start.sh` has the same flaw and gets an init process
+(`init: true`).
+
+Now: stop in under 2 seconds, everything answering 9 seconds after start.
+Under Docker the same images are simply killed after 10 seconds, which is why
+upstream does not notice.
+
+## 12. Leave upstream's start-up resource rebuild alone
+
+Upstream's `start.sh` rebuilds the website's static resources at every start,
+because it tests for a file name the build no longer produces. Measured: 5
+seconds, no network access needed. A shim to skip it was written and then
+dropped: not worth a local divergence.
+
+## 13. Replacing the mirror starts from fresh volumes
+
+`./mb bootstrap --recreate` downloads and verifies the new dumps first, then
+removes the database and Solr volumes and follows the first-time path. Solr
+restores a collection into a new directory and keeps the old one (upstream PR
+319), so restoring on top of loaded indexes would leave about 100 GB of dead
+files; dropping and re-creating the database in place would leave the
+indexer's schema and trigger behind. One code path, no leftovers.
+
+For the same reason `import-db` and `load-search` refuse to run when data is
+already present.
+
+## 14. Accept that the search archives are slightly newer than the dump
+
+MetaBrainz takes the index archives about four hours after the database dump,
+from its live search servers, and says so in the archives' README: they are
+meant for mirrors that replicate. Until the first replication run, search can
+therefore return a few hundred entities the database does not have yet
+(measured for artists: 100 of 3 058 245), and a lookup of such an MBID answers
+404. beets treats a 404 candidate as "not found" and moves on.
+
+Replication closes the gap by itself: the missing changes are in the first
+packets, and applying them re-indexes the affected documents. Rebuilding all
+indexes locally (`./mb reindex`, hours) is the way to get an exact match
+without a token; it was not judged worth it.
+
+## 15. Autostart is prepared, not enabled
+
+`./mb service install` installs and enables a systemd user unit that starts
+the stack at login. It has not been run: a service that starts by itself on
+someone's desktop is their decision, and the agent doing the setup was not
+permitted to make it. Until then the stack runs until the next logout or
+reboot and is started with `./mb up`.
+
+## 16. Lifting beets' own request spacing is opt-in
+
+beets 2.14 spaces all HTTP requests 0.25 s apart, with no setting to change
+it. Against the mirror that spacing, not the server, is what limits an import.
+`beets/plugins/localbrainz.py` removes it for requests to the configured
+MusicBrainz host only, and never for musicbrainz.org. It patches beets
+internals, so it is a separate plugin the user chooses to load, not something
+the mirror depends on. Numbers in [beets.md](beets.md).
