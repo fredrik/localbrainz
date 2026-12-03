@@ -109,7 +109,7 @@
 <li>Whether MetaBrainz is producing packets: <a class="ext" href="https://metabrainz.org/api/musicbrainz/replication-check">https://metabrainz.org/api/musicbrainz/replication-check</a>.</li>
 <li>The first replication run also evens out the small difference between the database dump and the search archives (decision 14).</li>
 </ul>
-<p>What was tested here: everything up to the request to MetaBrainz. With a dummy token the server container sees the token and the crontab; <code class="nb">./mb replicate</code> refuses clearly without one. An actual packet has not been applied, because there is no token yet.</p>
+<p>What was tested here: on 3 December 2026 <code class="nb">./mb replicate</code> applied 43 packets (190936 to 190978, 42 hours of changes) in about 13 minutes, some 18 seconds a packet, and left about 650 000 rows in the index queue for the indexer to work through. A run that is interrupted in the middle of a packet is picked up by the next one. Without a token <code class="nb">./mb replicate</code> refuses clearly.</p>
 <h2 id="search-indexes">Search indexes<a class="anchor" href="#search-indexes" aria-label="Link to this section">#</a></h2>
 <p>The indexes were restored from MetaBrainz's archives. From then on the <code class="nb">indexer</code> service keeps them current: a trigger copies every replicated change into the table <code class="nb">sir.pending_data</code>, and the indexer polls it every five seconds and updates Solr, where changes become searchable within ten seconds.</p>
 <p>Check that chain at any time, without a token and without changing data:</p>
@@ -222,6 +222,10 @@ podman image rm localhost/localbrainz_musicbrainz localhost/localbrainz_indexer 
 <tr>
 <td>Replication stopped</td>
 <td><code>./mb exec musicbrainz tail mirror.log</code>; a schema change needs an <a href="#upgrade">upgrade</a></td>
+</tr>
+<tr>
+<td><code class="nb">mirror.log</code> says <code>Temporary failure in name resolution</code>, while <code class="nb">db</code> and <code class="nb">search</code> still resolve</td>
+<td>The host's <code class="nb">/etc/resolv.conf</code> was replaced while the stack was up (NetworkManager does that on a network change), and podman's DNS forwarder fell back to an address it cannot reach; see <a href="../docs/podman.html#dns">podman.md</a>. Remedy: <code>podman network update localbrainz_default --dns-add 169.254.1.1</code>, then <code class="nb">./mb replicate</code></td>
 </tr>
 <tr>
 <td>Something else</td>

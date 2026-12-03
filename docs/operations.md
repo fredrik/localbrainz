@@ -113,10 +113,11 @@ Things to know:
 - The first replication run also evens out the small difference between the
   database dump and the search archives (decision 14).
 
-What was tested here: everything up to the request to MetaBrainz. With a dummy
-token the server container sees the token and the crontab; `./mb replicate`
-refuses clearly without one. An actual packet has not been applied, because
-there is no token yet.
+What was tested here: on 3 December 2026 `./mb replicate` applied 43 packets
+(190936 to 190978, 42 hours of changes) in about 13 minutes, some 18 seconds a
+packet, and left about 650 000 rows in the index queue for the indexer to work
+through. A run that is interrupted in the middle of a packet is picked up by
+the next one. Without a token `./mb replicate` refuses clearly.
 
 ## Search indexes
 
@@ -273,4 +274,5 @@ podman image rm localhost/localbrainz_musicbrainz localhost/localbrainz_indexer 
 | `mb: submodule missing` | `git submodule update --init` |
 | A command says a short image name cannot be resolved | Run it through `./mb compose ...`, which sets the registry configuration |
 | Replication stopped | `./mb exec musicbrainz tail mirror.log`; a schema change needs an [upgrade](#upgrade) |
+| `mirror.log` says `Temporary failure in name resolution`, while `db` and `search` still resolve | The host's `/etc/resolv.conf` was replaced while the stack was up (NetworkManager does that on a network change), and podman's DNS forwarder fell back to an address it cannot reach; see [podman.md](podman.md#dns). Remedy: `podman network update localbrainz_default --dns-add 169.254.1.1`, then `./mb replicate` |
 | Something else | `./mb logs <service>`, upstream's `musicbrainz-docker/TROUBLESHOOTING.md` |

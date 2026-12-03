@@ -47,3 +47,12 @@ services:
     # in front of the JVM, and it shuts down cleanly within seconds.
     command: ["start-musicbrainz-solrcloud"]
     stop_grace_period: 2m
+
+networks:
+  default:
+    # Forward names podman's resolver does not know to pasta's DNS address
+    # (the host's resolver) instead of to whatever /etc/resolv.conf says.
+    # Without it, replication cannot resolve metabrainz.org after the host
+    # rewrites that file (docs/podman.md#dns, decision 17). Applies when the
+    # network is created.
+    x-podman.dns: ["169.254.1.1"]

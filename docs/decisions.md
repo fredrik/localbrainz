@@ -183,3 +183,20 @@ it. Against the mirror that spacing, not the server, is what limits an import.
 MusicBrainz host only, and never for musicbrainz.org. It patches beets
 internals, so it is a separate plugin the user chooses to load, not something
 the mirror depends on. Numbers in [beets.md](beets.md).
+
+## 17. Name the DNS forwarder on the project network
+
+The project network forwards outside names to `169.254.1.1`, the address at
+which podman's pasta passes DNS queries to the host's resolver
+(`x-podman.dns` in `compose/localbrainz.yml`). Left alone, aardvark-dns
+forwards to the servers in `/etc/resolv.conf`, and loses podman's working
+version of that file when the host replaces it; on 3 December 2026 that made
+the first replication run fail with `Temporary failure in name resolution`
+while the service names still resolved. Details in
+[podman.md](podman.md#dns).
+
+The setting is read when the network is created. A network that already
+exists takes it with `podman network update localbrainz_default --dns-add
+169.254.1.1`, without a restart. The address is podman's default and not
+specific to this machine; a host that changes pasta's `--dns-forward` has to
+change it here too.

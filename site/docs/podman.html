@@ -24,7 +24,7 @@
       <h1>Running upstream's compose project on rootless podman</h1>
       <div class="src">Rendered from <a href="https://github.com/fredrik/localbrainz/blob/main/docs/podman.md">docs/podman.md</a></div>
     </div>
-    
+    <details class="toc-inline"><summary class="mono">On this page</summary><ul><li><a class="h2" href="#dns">DNS</a></li><li><a class="h2" href="#upstream-behaviour-that-podman-made-visible">Upstream behaviour that podman made visible</a></li><li><a class="h2" href="#things-to-know-when-using-podman-compose-directly">Things to know when using podman-compose directly</a></li></ul></details>
     <article class="prose">
 <p>Upstream documents Docker with Docker Compose v2. This host has rootless podman 6.2 and podman-compose 1.6 (<code class="nb">docker</code> is the <code class="nb">podman-docker</code> shim). What differs, and how this repository deals with it:</p>
 <div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table class="w3">
@@ -83,6 +83,12 @@
 </tr>
 </tbody>
 </table></div>
+<h2 id="dns">DNS<a class="anchor" href="#dns" aria-label="Link to this section">#</a></h2>
+<p>Containers ask aardvark-dns, podman's resolver on the project network. It answers for the service names itself and forwards everything else to the name servers in <code class="nb">/etc/resolv.conf</code>, over which podman mounts a version that works inside its rootless network namespace.</p>
+<p>That mount is lost when something replaces the host's <code class="nb">/etc/resolv.conf</code> while the stack is up; NetworkManager does so on every network change. Where the host file names systemd-resolved's <code class="nb">127.0.0.53</code>, aardvark-dns then forwards to an address nothing listens on in its namespace: <code class="nb">db</code> and <code class="nb">search</code> still resolve, every outside name fails, and replication logs <code>Temporary failure in name resolution</code> (seen on 3 December 2026 with podman 6.2.1 and aardvark-dns 2.1.0; <code class="nb">journalctl --user</code> shows <code>dns request got empty response</code>).</p>
+<p>Naming a forwarder on the network itself takes <code class="nb">/etc/resolv.conf</code> out of the picture. <code class="nb">169.254.1.1</code> is the address at which podman's pasta hands DNS queries to the host's resolver:</p>
+<div class="pre-wrap"><span class="lang">bash</span><pre tabindex="0"><code>podman network update localbrainz_default --dns-add 169.254.1.1</code></pre></div>
+<p><code class="nb">compose/localbrainz.yml</code> sets this (<code class="nb">x-podman.dns</code>) for a network that is being created, which happens on the first <code class="nb">./mb up</code> and after <code class="nb">./mb down</code> (decision 17). A network that already exists takes the setting from the command above, at once and without restarting containers; undo with <code class="nb">--dns-drop</code>.</p>
 <h2 id="upstream-behaviour-that-podman-made-visible">Upstream behaviour that podman made visible<a class="anchor" href="#upstream-behaviour-that-podman-made-visible" aria-label="Link to this section">#</a></h2>
 <p>Not podman's fault, but found here and handled in <code class="nb">compose/localbrainz.yml</code> or <code class="nb">./mb</code>:</p>
 <ul>
@@ -107,7 +113,7 @@
   <div class="mono">Data: <a href="https://musicbrainz.org">MusicBrainz</a>, by the <a href="https://metabrainz.org">MetaBrainz Foundation</a><br>Fonts: Fraunces, Inter, JetBrains Mono (<a href="../fonts/README">SIL OFL</a>)</div>
 </footer></div>
   </main>
-  <div></div>
+  <aside class="toc" aria-label="On this page"><span class="mono">On this page</span><ul><li><a class="h2" href="#dns">DNS</a></li><li><a class="h2" href="#upstream-behaviour-that-podman-made-visible">Upstream behaviour that podman made visible</a></li><li><a class="h2" href="#things-to-know-when-using-podman-compose-directly">Things to know when using podman-compose directly</a></li></ul></aside>
 </div>
 <div id="tip" role="status"></div>
 <script src="../assets/site.js"></script>

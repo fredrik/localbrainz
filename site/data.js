@@ -13,19 +13,19 @@ window.LOCALBRAINZ_FIGURES = {
   // [auto] date ./mb status last gave different figures
   "status.read_on": "2026-12-03",
   // [auto] ./mb status → database, "data as of"
-  "status.data_as_of": "2026-12-02 00:22 UTC",
+  "status.data_as_of": "2026-12-03 18:01 UTC",
   // [auto] ./mb status → database, replication packet
-  "status.packet": 190935,
+  "status.packet": 190978,
   // [auto] ./mb status → database, schema
   "status.schema": 31,
   // [auto] ./mb status → database, size
-  "status.db_size": "70 GB",
+  "status.db_size": "71 GB",
   // [auto] ./mb status → index queue, pending
-  "status.pending": 0,
+  "status.pending": 649536,
   // [auto] ./mb status → index queue, failing
   "status.failing": 0,
   // [auto] ./mb status → replication, token (none or present)
-  "status.token": "none",
+  "status.token": "present",
   // [auto] ./mb status → search: documents per Solr collection
   "status.search": {"annotation": 1408157, "area": 120171, "artist": 3058245, "cdstub": 269529, "editor": 0, "event": 131201, "instrument": 1064, "label": 357913, "place": 85198, "recording": 41213140, "release": 5977734, "release-group": 4681930, "series": 38846, "tag": 239660, "url": 23438912, "work": 2920737},
 

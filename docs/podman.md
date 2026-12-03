@@ -16,6 +16,36 @@ What differs, and how this repository deals with it:
 | `logging: json-file` with `max-size`/`max-file` | podman accepts the options (`json-file` is its `k8s-file` driver) | unchanged |
 | Container names `musicbrainz-docker-db-1` | podman-compose uses underscores and puts the stack in a pod | names are `localbrainz_<service>_1`, pod `pod_localbrainz` |
 
+## DNS
+
+Containers ask aardvark-dns, podman's resolver on the project network. It
+answers for the service names itself and forwards everything else to the
+name servers in `/etc/resolv.conf`, over which podman mounts a version that
+works inside its rootless network namespace.
+
+That mount is lost when something replaces the host's `/etc/resolv.conf`
+while the stack is up; NetworkManager does so on every network change. Where
+the host file names systemd-resolved's `127.0.0.53`, aardvark-dns then
+forwards to an address nothing listens on in its namespace: `db` and `search`
+still resolve, every outside name fails, and replication logs `Temporary
+failure in name resolution` (seen on 3 December 2026 with podman 6.2.1 and
+aardvark-dns 2.1.0; `journalctl --user` shows `dns request got empty
+response`).
+
+Naming a forwarder on the network itself takes `/etc/resolv.conf` out of the
+picture. `169.254.1.1` is the address at which podman's pasta hands DNS
+queries to the host's resolver:
+
+```bash
+podman network update localbrainz_default --dns-add 169.254.1.1
+```
+
+`compose/localbrainz.yml` sets this (`x-podman.dns`) for a network that is
+being created, which happens on the first `./mb up` and after `./mb down`
+(decision 17). A network that already exists takes the setting from the
+command above, at once and without restarting containers; undo with
+`--dns-drop`.
+
 ## Upstream behaviour that podman made visible
 
 Not podman's fault, but found here and handled in `compose/localbrainz.yml`
