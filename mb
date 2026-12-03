@@ -13,6 +13,7 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 UPSTREAM=$ROOT/musicbrainz-docker
 TOKEN_FILE=$ROOT/secrets/metabrainz_access_token
+BASE_URL_DEFAULT=https://data.metabrainz.org/pub/musicbrainz
 
 die() { echo "mb: $*" >&2; exit 1; }
 info() { echo "mb: $*" >&2; }
@@ -51,6 +52,180 @@ compose() {
   (cd "$UPSTREAM" && exec podman-compose "$@")
 }
 
+# --- helpers -----------------------------------------------------------------
+
+# Name of the container of a compose service.
+ctr() { echo "${COMPOSE_PROJECT_NAME}_${1}_1"; }
+
+is_running() {
+  [[ $(podman inspect --format '{{.State.Running}}' "$(ctr "$1")" 2>/dev/null) == true ]]
+}
+
+require_running() {
+  local svc
+  for svc in "$@"; do
+    is_running "$svc" || die "service '$svc' is not running; run: ./mb up"
+  done
+}
+
+wait_for_db() {
+  local i
+  for ((i = 0; i < 120; i++)); do
+    podman exec "$(ctr db)" pg_isready -q -U musicbrainz 2>/dev/null && return 0
+    sleep 1
+  done
+  die "PostgreSQL did not become ready within 2 minutes"
+}
+
+wait_for_search() {
+  local i
+  for ((i = 0; i < 180; i++)); do
+    # The first start creates the collections with a temporary local Solr;
+    # only the final instance answers once the first-run marker is gone.
+    podman exec "$(ctr search)" bash -c \
+      '[[ ! -f $SOLR_HOME/musicbrainz-solrcloud-first-run ]] &&
+       curl -fsS "http://localhost:8983/solr/admin/collections?action=CLUSTERSTATUS" >/dev/null' \
+      2>/dev/null && return 0
+    sleep 2
+  done
+  die "Solr did not become ready within 6 minutes"
+}
+
+# psql against the mirror database, as the musicbrainz superuser.
+psql_mb() { podman exec -i "$(ctr db)" psql -X -U musicbrainz -d musicbrainz_db "$@"; }
+
+db_exists() {
+  [[ $(podman exec "$(ctr db)" psql -X -U musicbrainz -d postgres -Atc \
+    "SELECT 1 FROM pg_database WHERE datname = 'musicbrainz_db'") == 1 ]]
+}
+
+# Run a one-off command in a fresh container of the musicbrainz service.
+run_musicbrainz() { compose run --rm --no-deps -T musicbrainz "$@"; }
+
+# --- data ----------------------------------------------------------------------
+
+metabrainz_notice() {
+  cat >&2 <<'EOF'
+------------------------------------------------------------------------------
+The data about to be downloaded is provided by the MetaBrainz Foundation.
+
+  * Commercial or business use: MetaBrainz requires you to sign up and
+    support them financially.
+  * Non-commercial use: MetaBrainz asks you to sign up (it is free), so they
+    can understand how their data is used, and welcomes donations.
+
+  Sign up:  https://metabrainz.org/supporters/account-type
+  Donate:   https://metabrainz.org/donate
+  Licences: https://musicbrainz.org/doc/About/Data_License
+
+Upstream's download scripts ask which of the two applies and record the
+answer. localbrainz does not answer that question for you.
+------------------------------------------------------------------------------
+EOF
+}
+
+# Print "<fullexport timestamp> <solr-backup timestamp>" of the newest search
+# index backup and the database dump made on the same day.
+resolve_snapshot() {
+  local base=${MUSICBRAINZ_BASE_DOWNLOAD_URL:-$BASE_URL_DEFAULT} search day db
+  search=$(curl -fsS "$base/data/solr-backups/LATEST") ||
+    die "cannot read $base/data/solr-backups/LATEST"
+  [[ $search =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "unexpected LATEST content: '$search'"
+  day=${search%%-*}
+  db=$(curl -fsS "$base/data/fullexport/" | grep -oE "href=\"$day-[0-9]{6}" | head -1 | cut -d'"' -f2) || true
+  [[ -n $db ]] || die "no database dump found for $day (search indexes: $search)"
+  echo "$db $search"
+}
+
+# fetch_target db|search <timestamp>
+#
+# Both downloads run in a throwaway container of the musicbrainz image (it has
+# wget and sha256sum and is needed anyway), with the target volume mounted
+# where the service containers expect it.
+fetch_target() {
+  local target=$1 timestamp=$2 volume mountpoint
+  local image=localhost/${COMPOSE_PROJECT_NAME}_musicbrainz
+  case "$target" in
+    db)
+      volume=${COMPOSE_PROJECT_NAME}_dbdump
+      mountpoint=/media/dbdump
+      ;;
+    search)
+      volume=${COMPOSE_PROJECT_NAME}_solrdump
+      mountpoint=/var/cache/musicbrainz/solr-backups
+      ;;
+  esac
+  podman image exists "$image" || die "image $image not found; run: ./mb build"
+  podman volume exists "$volume" || die "volume $volume not found; run: ./mb up"
+  info "fetching $target snapshot $timestamp into volume $volume"
+  podman run --rm --name "${COMPOSE_PROJECT_NAME}_fetch_$target" \
+    --volume "$volume:$mountpoint" \
+    --volume "$ROOT/container:/localbrainz:ro" \
+    --env MUSICBRAINZ_BASE_DOWNLOAD_URL="${MUSICBRAINZ_BASE_DOWNLOAD_URL:-$BASE_URL_DEFAULT}" \
+    --entrypoint bash "$image" /localbrainz/fetch.sh "$target" "$timestamp"
+}
+
+cmd_fetch() {
+  local what=${1:-all} db search
+  [[ $what =~ ^(all|db|search)$ ]] || die "usage: ./mb fetch [all|db|search]"
+  metabrainz_notice
+  read -r db search < <(resolve_snapshot)
+  info "snapshot: database dump $db, search indexes $search"
+  [[ $what == search ]] || fetch_target db "$db"
+  [[ $what == db ]] || fetch_target search "$search"
+}
+
+cmd_import_db() {
+  local recreate=0
+  case "${1:-}" in
+    "") ;;
+    --recreate) recreate=1 ;;
+    *) die "usage: ./mb import-db [--recreate]" ;;
+  esac
+
+  compose up -d db valkey
+  wait_for_db
+
+  if db_exists; then
+    ((recreate)) ||
+      die "database musicbrainz_db already exists; to replace it: ./mb import-db --recreate"
+    info "stopping the services that use the database"
+    local svc
+    for svc in musicbrainz indexer; do
+      if is_running "$svc"; then podman stop "$(ctr "$svc")" >/dev/null; fi
+    done
+    info "dropping database musicbrainz_db"
+    podman exec "$(ctr db)" psql -X -U musicbrainz -d postgres -v ON_ERROR_STOP=1 \
+      -c 'DROP DATABASE musicbrainz_db WITH (FORCE)'
+  fi
+
+  info "importing the database dump (this takes a while)"
+  run_musicbrainz createdb.sh
+
+  info "building materialized tables"
+  run_musicbrainz bash -c \
+    'carton exec -- ./admin/BuildMaterializedTables --database=MAINTENANCE all'
+}
+
+cmd_load_search() {
+  compose up -d search
+  wait_for_search
+  info "restoring the Solr collections from the downloaded archives"
+  podman exec "$(ctr search)" load-backup-archives
+}
+
+# Create the sir schema and the trigger that queues replicated changes for the
+# indexer. Idempotent.
+cmd_sir_setup() {
+  require_running db indexer
+  if [[ $(psql_mb -Atc "SELECT 1 FROM pg_namespace WHERE nspname = 'sir'") == 1 ]]; then
+    info "sir schema already installed"
+    return
+  fi
+  info "installing the sir schema and trigger"
+  podman exec "$(ctr indexer)" python -m sir setup
+}
+
 # --- commands ----------------------------------------------------------------
 
 usage() {
@@ -63,6 +238,15 @@ Stack
   ps                  List the containers of the stack
   logs [svc...]       Show logs (pass -f to follow)
   compose <args>      Run podman-compose with the stack's environment
+  build               Build (or pull) the images
+
+Data
+  fetch [db|search]   Download the newest database dump and the search
+                      indexes built from it (both when no argument is given)
+  import-db [--recreate]
+                      Create the database from the downloaded dump
+  load-search         Restore the search indexes from the downloaded archives
+  sir-setup           Install the indexer's schema and trigger in the database
 
 Run ./mb help for this text.
 EOF
@@ -79,6 +263,11 @@ main() {
     ps) load_env; compose ps "$@" ;;
     logs) load_env; compose logs "$@" ;;
     compose) load_env; compose "$@" ;;
+    build) load_env; compose build "$@" ;;
+    fetch) load_env; cmd_fetch "$@" ;;
+    import-db) load_env; cmd_import_db "$@" ;;
+    load-search) load_env; cmd_load_search "$@" ;;
+    sir-setup) load_env; cmd_sir_setup "$@" ;;
     *) die "unknown command '$cmd' (try: ./mb help)" ;;
   esac
 }
