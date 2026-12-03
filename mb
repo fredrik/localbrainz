@@ -447,38 +447,58 @@ cmd_status() {
   fi
 }
 
-# Requests of the kind beets makes, against the published port.
+# The requests beets 2.14 sends (see beets/README.md), against the published
+# port. Each step uses an MBID returned by the previous one, so the database
+# and the search indexes are also checked against each other.
 cmd_smoke() {
-  local base failed=0
+  local base failed=0 body release recording
   base=$(web_url)
+  local inc_release='artists+media+recordings+release-groups+labels+artist-credits+aliases+recording-level-rels+work-rels+work-level-rels+artist-rels+isrcs+url-rels+release-rels+genres+tags'
+  local inc_browse='artist-credits+aliases+work-rels+artist-rels+recording-rels+release-rels'
+  local inc_recording='artists+aliases+isrcs+work-level-rels+artist-rels'
+  local various_artists='89ad4ac3\-39f7\-470e\-963a\-56509c546377'
 
-  check() { # check <description> <path-and-query> <jq filter that must be true>
-    local desc=$1 url=$base$2 filter=$3 body
+  uri() { jq -rn --arg v "$1" '$v | @uri'; }
+
+  check() { # check <description> <path and query> <jq filter that must hold>
+    local desc=$1 url=$base$2 filter=$3
     if body=$(curl -fsS --max-time 60 "$url" 2>/dev/null) &&
       jq -e "$filter" >/dev/null 2>&1 <<< "$body"; then
       printf '  ok    %s\n' "$desc"
     else
       printf '  FAIL  %s\n        %s\n' "$desc" "$url"
       failed=1
+      body='{}'
     fi
   }
 
   echo "smoke test against $base"
-  check "lookup: artist by MBID (database)" \
-    "/ws/2/artist/b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d?fmt=json" \
-    '.name == "The Beatles"'
-  check "lookup: release with recordings and artist credits (database)" \
-    "/ws/2/release/b84ee12a-09ef-421b-82de-0441a926375b?inc=recordings+artist-credits+release-groups+labels+media&fmt=json" \
-    '.media | length > 0'
-  check "search: release by artist and title (Solr)" \
-    "/ws/2/release?query=release:%22Abbey%20Road%22%20AND%20artist:%22The%20Beatles%22&limit=5&fmt=json" \
-    '.count > 0 and (.releases | length > 0)'
-  check "search: recording by artist and title (Solr)" \
-    "/ws/2/recording?query=recording:%22Come%20Together%22%20AND%20artist:%22The%20Beatles%22&limit=5&fmt=json" \
-    '.count > 0 and (.recordings | length > 0)'
-  check "browse: releases of a release group (database)" \
-    "/ws/2/release?release-group=9162580e-5df4-32de-80cc-f45a8d8a9b1d&limit=5&fmt=json" \
-    '."release-count" > 0'
+
+  check "album search (Solr)" \
+    "/ws/2/release?limit=5&query=$(uri 'release:(abbey road) artist:(the beatles)')&fmt=json" \
+    '.count > 0 and (.releases | length) == 5'
+  release=$(jq -r '.releases[0].id // empty' <<< "$body")
+
+  check "release lookup with beets' includes (PostgreSQL)" \
+    "/ws/2/release/$release?inc=$inc_release&fmt=json" \
+    ".id == \"$release\" and (.media | length) > 0 and (.media[0].tracks | length) > 0"
+  recording=$(jq -r '.media[0].tracks[0].recording.id // empty' <<< "$body")
+
+  check "recordings of a release, browse (PostgreSQL)" \
+    "/ws/2/recording?release=$release&limit=100&offset=0&inc=$inc_browse&fmt=json" \
+    '."recording-count" > 0 and (.recordings | length) > 0'
+
+  check "recording lookup, as for singletons (PostgreSQL)" \
+    "/ws/2/recording/$recording?inc=$inc_recording&fmt=json" \
+    ".id == \"$recording\""
+
+  check "recording search, as for singletons (Solr)" \
+    "/ws/2/recording?limit=5&query=$(uri 'artist:(the beatles) recording:(come together)')&fmt=json" \
+    '.count > 0 and (.recordings | length) > 0'
+
+  check "compilation search by Various Artists MBID (Solr)" \
+    "/ws/2/release?limit=5&query=$(uri "release:(now that's what i call music) arid:($various_artists)")&fmt=json" \
+    '.count > 0 and (.releases | length) > 0'
 
   ((failed == 0)) || die "smoke test failed"
   echo "all checks passed"

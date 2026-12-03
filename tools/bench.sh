@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Load-test the mirror's web service with the two kinds of request beets
-# makes: release lookups by MBID and release searches by artist and title.
+# Load-test the mirror's web service with the two requests beets 2.14 makes
+# for an album: the release lookup by MBID and the search by artist and title.
 # The releases are sampled at random from the mirror's own database, so the
 # test needs no music files.
 #
@@ -37,7 +37,7 @@ addr=${MUSICBRAINZ_DOCKER_HOST_IPADDRCOL%:}
 base=http://$addr:$MUSICBRAINZ_WEB_SERVER_PORT
 
 # The includes beets asks for when it looks a release up.
-inc='artists+media+recordings+release-groups+labels+artist-credits+aliases+recording-level-rels+work-rels+work-level-rels+artist-rels+isrcs+url-rels+release-rels+tags'
+inc='artists+media+recordings+release-groups+labels+artist-credits+aliases+recording-level-rels+work-rels+work-level-rels+artist-rels+isrcs+url-rels+release-rels+genres+tags'
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -86,12 +86,13 @@ if [[ $what != search ]]; then
 fi
 
 if [[ $what != lookup ]]; then
-  # release:"<title>" AND artist:"<credit>", Lucene-escaped and URL-encoded.
+  # beets' album search: release:(<title>) artist:(<credit>), lower-cased,
+  # Lucene special characters escaped, five results.
   jq -Rr --arg base "$base" '
+    def esc: ascii_downcase | gsub("(?<c>[-+!(){}\\[\\]^\"~*?:\\\\/&|])"; "\\\(.c)");
     split("\t") as [$gid, $title, $artist]
-    | def esc: gsub("(?<c>[\\\\\"])"; "\\\(.c)");
-      "release:\"\($title | esc)\" AND artist:\"\($artist | esc)\""
-    | "\($base)/ws/2/release?query=\(@uri)&limit=5&fmt=json"' \
+    | "release:(\($title | esc)) artist:(\($artist | esc))"
+    | "\($base)/ws/2/release?limit=5&query=\(@uri)&fmt=json"' \
     "$work/releases.tsv" > "$work/search.urls"
   run search "$work/search.urls"
 fi
