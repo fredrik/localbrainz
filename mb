@@ -237,11 +237,18 @@ cmd_import_db() {
   info "building materialized tables"
   run_once musicbrainz bash -c \
     'carton exec -- ./admin/BuildMaterializedTables --database=MAINTENANCE all'
+
+  # Flush the bulk load to the data files now, so that the next shutdown of
+  # PostgreSQL does not have to (it took two minutes when left to it).
+  psql_mb -q -c CHECKPOINT
 }
 
 cmd_load_search() {
   compose up -d search
   wait_for_search
+  podman exec "$(ctr search)" bash -c \
+    'compgen -G "/var/cache/musicbrainz/solr-backups/*.tar.zst" >/dev/null' ||
+    die "no search index archives downloaded; run: ./mb fetch search"
   info "restoring the Solr collections from the downloaded archives"
   podman exec "$(ctr search)" load-backup-archives
 }
@@ -342,6 +349,16 @@ cmd_replicate() {
     lines=$(wc -l < mirror.log 2>/dev/null || echo 0)
     replication.sh
     tail -n +$((lines + 1)) mirror.log'
+}
+
+# Run a command inside the running container of a service.
+cmd_exec() {
+  [[ $# -ge 2 ]] || die "usage: ./mb exec <service> <command> [args]"
+  local svc=$1 tty=()
+  shift
+  require_running "$svc"
+  [[ -t 0 && -t 1 ]] && tty=(-t)
+  podman exec -i "${tty[@]}" "$(ctr "$svc")" "$@"
 }
 
 cmd_psql() {
@@ -487,6 +504,7 @@ Everyday
   logs [-f] [svc...]  Show logs of db, search, valkey, musicbrainz, indexer
   smoke               Send the kinds of requests beets makes and check the answers
   psql [args]         psql in the mirror database
+  exec <svc> <cmd>    Run a command in a service's container
 
 Replication (needs a MetaBrainz access token)
   token               Save the token (prompted, or read from standard input)
@@ -532,6 +550,7 @@ main() {
     logs) compose logs "$@" ;;
     smoke) cmd_smoke "$@" ;;
     psql) cmd_psql "$@" ;;
+    exec) cmd_exec "$@" ;;
     token) cmd_token "$@" ;;
     replicate) cmd_replicate "$@" ;;
     bootstrap) cmd_bootstrap "$@" ;;
