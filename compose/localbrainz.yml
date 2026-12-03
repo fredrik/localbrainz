@@ -25,6 +25,12 @@ services:
     stop_grace_period: 2m
 
   musicbrainz:
+    # PID 1 is upstream's start.sh, a shell that does not react to SIGTERM, so
+    # every stop sat out podman's 10 second timeout before the kill. With an
+    # init process in front, a stop request ends the script at once. Nothing
+    # is lost: the workers are stateless, and PostgreSQL rolls back an
+    # interrupted replication run, which the next run repeats.
+    init: true
     ports:
       # Added to upstream's mapping (an IPv4 address, 127.0.0.1 by default):
       # "localhost" resolves to ::1 first on most systems, so listen there
@@ -35,5 +41,9 @@ services:
   search:
     environment:
       SOLR_HEAP: ${SOLR_HEAP}
-    # Time for Solr to close its cores cleanly.
+    # The image's CMD is in shell form, which leaves /bin/sh as PID 1. It never
+    # passes SIGTERM on, so Solr did not hear stop requests and was killed when
+    # the grace period ran out. In exec form the Solr start scripts put tini
+    # in front of the JVM, and it shuts down cleanly within seconds.
+    command: ["start-musicbrainz-solrcloud"]
     stop_grace_period: 2m
