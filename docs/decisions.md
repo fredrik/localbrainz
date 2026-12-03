@@ -54,7 +54,8 @@ hours on 16 threads) or restored from the archives MetaBrainz publishes
 alongside each dump (about 70 GB). The download runs at roughly 75 MB/s
 here, so restoring is several times faster and uses no CPU. `./mb fetch`
 always takes the newest index archives and the database dump of the same day,
-so the two are consistent.
+so the two belong together (decision 14 covers the small difference that
+remains).
 
 Building locally remains available: `./mb reindex`.
 
@@ -170,10 +171,9 @@ without a token; it was not judged worth it.
 ## 15. Autostart is prepared, not enabled
 
 `./mb service install` installs and enables a systemd user unit that starts
-the stack at login. It has not been run: a service that starts by itself on
-someone's desktop is their decision, and the agent doing the setup was not
-permitted to make it. Until then the stack runs until the next logout or
-reboot and is started with `./mb up`.
+the stack at login. It has not been run: asked on 3 December 2026, the owner
+chose to start the mirror by hand (`./mb up`) when it is wanted. The stack
+therefore runs until the next logout or reboot.
 
 ## 16. Lifting beets' own request spacing is opt-in
 
