@@ -1,0 +1,33 @@
+# Throwaway beets image for the localbrainz test harness (see README.md).
+#
+# Built by `beets/harness build` as localhost/localbrainz-beets. Only beets
+# and its dependencies are installed; the harness' own Python helpers are
+# bind-mounted from beets/lib at run time, so editing them needs no rebuild.
+
+FROM docker.io/library/python:3.13-slim
+
+# The beets release under test. Bump deliberately: the MusicBrainz plugin
+# options documented in README.md were verified against exactly this version.
+ARG BEETS_VERSION=2.14.1
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LANG=C.UTF-8
+
+# constraints.txt pins every transitive dependency (mediafile, mutagen,
+# requests, requests-ratelimiter, ...) to the versions the harness was
+# verified with, so a rebuild next month gives the same beets behaviour.
+COPY constraints.txt /tmp/constraints.txt
+RUN pip install --constraint /tmp/constraints.txt "beets==${BEETS_VERSION}" \
+    && rm /tmp/constraints.txt \
+    && python -c "import beets, beetsplug.musicbrainz, mediafile, mutagen; assert beets.__version__ == '${BEETS_VERSION}', beets.__version__"
+
+LABEL org.opencontainers.image.title="localbrainz-beets" \
+      org.opencontainers.image.description="beets ${BEETS_VERSION} for the localbrainz test harness" \
+      localbrainz.beets.version="${BEETS_VERSION}"
+
+WORKDIR /work
+CMD ["beet", "version"]

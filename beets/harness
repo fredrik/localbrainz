@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+#
+# harness - run beets in a throwaway podman container against a MusicBrainz
+# server (the local mirror, or musicbrainz.org) and measure how well it tags
+# real music. See README.md next to this script.
+#
+# This script only builds the image and starts containers; everything else is
+# Python in ./lib, bind-mounted read-only and executed inside the container.
+
+set -euo pipefail
+
+HERE=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+ROOT=$(dirname -- "$HERE")
+
+IMAGE=${BEETS_HARNESS_IMAGE:-localhost/localbrainz-beets}
+MUSIC_DIR=${BEETS_HARNESS_MUSIC:-/mnt/music}
+VAR_DIR=${BEETS_HARNESS_VAR:-$ROOT/var/beets}
+
+die() { echo "harness: $*" >&2; exit 1; }
+info() { echo "harness: $*" >&2; }
+
+usage() {
+  cat <<'EOF'
+Usage: beets/harness <command> [options]
+
+Setup
+  build [podman-build args]   Build the image localhost/localbrainz-beets
+                              (e.g. `build --no-cache` for a clean rebuild)
+
+Datasets (written to var/beets/, read from the library mounted read-only)
+  prepare-sample [--albums N] [--seed S] [--max-gb G]
+                              Full copies of N albums that carry MusicBrainz
+                              release IDs (default 24 albums, at most 12 GB)
+  prepare-stubs [--limit N] [--seed S] [--workers W] [--force]
+                              Metadata-only FLAC stubs of the whole library,
+                              or of a deterministic subset of N albums
+
+Runs (written to var/beets/runs/<run>/)
+  import --dataset sample|stubs --variant ids|noids --server HOST[:PORT]
+         [--https] [--ratelimit N] [--limit N] [--seed S] [--only GLOB]
+         [--mode tagonly|full] [--jobs N] [--run-name NAME] [--force]
+         [--set KEY=VALUE] [--keep-library] [--no-preflight]
+                              Run `beet import -q` against the given server
+  check-server --server HOST[:PORT] [--https] [--dataset D] [--count N]
+                              Send the requests beets would send (ID lookup,
+                              search) and show status and timing
+  report <run>                Compare a run with the dataset's ground truth;
+                              writes report.json and report.md, prints the
+                              latter
+  compare <runA> <runB>       Per-album comparison of two runs of the same
+                              dataset and variant, plus timing ratios
+
+Every command accepts --help. Datasets are deterministic for a given seed
+and all commands can be re-run safely.
+
+Environment
+  BEETS_HARNESS_MUSIC   music library to read (default: /mnt/music)
+  BEETS_HARNESS_VAR     data directory (default: <repository>/var/beets)
+  BEETS_HARNESS_IMAGE   image name (default: localhost/localbrainz-beets)
+EOF
+}
+
+cmd_build() {
+  podman build --pull=missing --tag "$IMAGE" --file "$HERE/Containerfile" "$@" "$HERE"
+  podman run --rm --pull=never --network none "$IMAGE" python -c '
+import sys
+from importlib.metadata import version
+print("harness: image ready:",
+      ", ".join(f"{p} {version(p)}" for p in ("beets", "mediafile", "mutagen", "requests")),
+      "on python", sys.version.split()[0])'
+}
+
+ensure_image() {
+  podman image exists "$IMAGE" && return
+  info "image $IMAGE not found, building it first"
+  # Build chatter goes to stderr: stdout may be a report somebody pipes away.
+  cmd_build >&2
+}
+
+ensure_music() {
+  [[ -d $MUSIC_DIR ]] ||
+    die "music library $MUSIC_DIR not found (override with BEETS_HARNESS_MUSIC)"
+  # The library is an automount. Look inside before starting the container so
+  # that podman bind-mounts the mounted file system, not the idle trigger.
+  local first
+  first=$(find "$MUSIC_DIR" -mindepth 1 -maxdepth 1 -print -quit)
+  [[ -n $first ]] || die "music library $MUSIC_DIR is empty; is it mounted?"
+}
+
+# in_container <network> <podman-run options>... -- <cli.py arguments>...
+in_container() {
+  local network=$1
+  shift
+  local -a opts=()
+  while [[ $1 != -- ]]; do
+    opts+=("$1")
+    shift
+  done
+  shift
+  # --rm: nothing outlives the command. The container name deliberately does
+  # not start with "localbrainz": that prefix belongs to the mirror's stack.
+  podman run --rm --pull=never \
+    --name "beets-harness-$$-$RANDOM" \
+    --network "$network" \
+    --volume "$HERE/lib:/harness:ro" \
+    "${opts[@]}" \
+    --env HARNESS_STAMP="$(date +%Y%m%d-%H%M%S)" \
+    --env HARNESS_HOST_DATA="$VAR_DIR" \
+    --env HARNESS_HOST_MUSIC="$MUSIC_DIR" \
+    --env HARNESS_IMAGE="$IMAGE" \
+    --workdir /data \
+    "$IMAGE" python /harness/cli.py "$@"
+}
+
+main() {
+  local cmd=${1:-help}
+  [[ $# -gt 0 ]] && shift
+
+  case "$cmd" in
+    help | -h | --help)
+      usage
+      ;;
+    build)
+      cmd_build "$@"
+      ;;
+    prepare-sample | prepare-stubs)
+      # The library is mounted read-only; only var/beets is writable.
+      ensure_image
+      ensure_music
+      mkdir -p "$VAR_DIR"
+      in_container none \
+        --volume "$MUSIC_DIR:/music:ro" \
+        --volume "$VAR_DIR:/data" \
+        -- "$cmd" "$@"
+      ;;
+    import | check-server)
+      # Datasets are read-only here, so no beets configuration can modify
+      # them; only var/beets/runs is writable. Host networking reaches a
+      # mirror that listens on 127.0.0.1.
+      ensure_image
+      mkdir -p "$VAR_DIR/runs"
+      in_container host \
+        --volume "$VAR_DIR:/data:ro" \
+        --volume "$VAR_DIR/runs:/data/runs" \
+        -- "$cmd" "$@"
+      ;;
+    report | compare)
+      ensure_image
+      mkdir -p "$VAR_DIR/runs"
+      in_container none \
+        --volume "$VAR_DIR:/data:ro" \
+        --volume "$VAR_DIR/runs:/data/runs" \
+        -- "$cmd" "$@"
+      ;;
+    *)
+      die "unknown command '$cmd' (try: beets/harness help)"
+      ;;
+  esac
+}
+
+main "$@"

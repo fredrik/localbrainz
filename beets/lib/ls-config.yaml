@@ -1,0 +1,9 @@
+# Overlay the harness passes to `beet ls -a` when it dumps a run's library
+# (beet -c ls-config.yaml ls -a ...). It replaces the run's plugin list, so no
+# metadata source is loaded for the dump, and adds an album field holding the
+# number of items in the album.
+plugins: [inline]
+album_fields:
+  item_count: len(items)
+ui:
+  color: no
