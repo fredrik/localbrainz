@@ -24,6 +24,14 @@ services:
     # podman's default of 10 seconds is not always enough during replication.
     stop_grace_period: 2m
 
+  musicbrainz:
+    ports:
+      # Added to upstream's mapping (an IPv4 address, 127.0.0.1 by default):
+      # "localhost" resolves to ::1 first on most systems, so listen there
+      # too. Without it clients that do not fall back to IPv4 get
+      # "connection refused" for http://localhost:5000.
+      - "[::1]:${MUSICBRAINZ_WEB_SERVER_PORT}:5000"
+
   search:
     environment:
       SOLR_HEAP: ${SOLR_HEAP}
