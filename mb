@@ -123,6 +123,13 @@ wait_for_web() {
   die "the web service at $(web_url) did not answer within 5 minutes; see: ./mb logs musicbrainz"
 }
 
+# Number of documents in a Solr collection. /advanced is the plain Lucene
+# handler; /select is dismax and does not understand *:*.
+solr_count() {
+  podman exec "$(ctr search)" curl -fsS \
+    "http://localhost:8983/solr/$1/advanced?q=*:*&rows=0&wt=json" | jq .response.numFound
+}
+
 # psql against the mirror database, as the musicbrainz superuser.
 psql_mb() { podman exec -i "$(ctr db)" psql -X -U musicbrainz -d musicbrainz_db "$@"; }
 
@@ -208,32 +215,18 @@ cmd_fetch() {
 }
 
 cmd_import_db() {
-  local recreate=0
-  case "${1:-}" in
-    "") ;;
-    --recreate) recreate=1 ;;
-    *) die "usage: ./mb import-db [--recreate]" ;;
-  esac
+  [[ $# -eq 0 ]] || die "usage: ./mb import-db"
 
-  compose up -d db valkey
+  compose up -d db valkey >/dev/null
   wait_for_db
-
   if db_exists; then
-    ((recreate)) ||
-      die "database musicbrainz_db already exists; to replace it: ./mb import-db --recreate"
-    info "stopping the services that use the database"
-    local svc
-    for svc in musicbrainz indexer; do
-      if is_running "$svc"; then podman stop "$(ctr "$svc")" >/dev/null; fi
-    done
-    info "dropping database musicbrainz_db"
-    podman exec "$(ctr db)" psql -X -U musicbrainz -d postgres -v ON_ERROR_STOP=1 \
-      -c 'DROP DATABASE musicbrainz_db WITH (FORCE)'
+    die "database musicbrainz_db already exists; to replace the mirror's data: ./mb bootstrap --recreate"
   fi
 
-  info "importing the database dump (this takes a while)"
+  info "importing the database dump (about half an hour)"
   run_once musicbrainz createdb.sh
 
+  # The indexer needs these tables; the server uses them to avoid slow queries.
   info "building materialized tables"
   run_once musicbrainz bash -c \
     'carton exec -- ./admin/BuildMaterializedTables --database=MAINTENANCE all'
@@ -244,7 +237,7 @@ cmd_import_db() {
 }
 
 cmd_load_search() {
-  compose up -d search
+  compose up -d search >/dev/null
   wait_for_search
   # The archives were written by a root container, and podman hands an empty
   # named volume to whichever user mounts it next; either way Solr's user
@@ -254,6 +247,11 @@ cmd_load_search() {
   podman exec "$(ctr search)" bash -c \
     'compgen -G "/var/cache/musicbrainz/solr-backups/*.tar.zst" >/dev/null' ||
     die "no search index archives downloaded; run: ./mb fetch search"
+  # Solr restores into a new index directory and keeps the old one, so a
+  # second restore would leave about 100 GB of dead files behind.
+  if [[ $(solr_count release) != 0 ]]; then
+    die "search indexes are already loaded; to replace the mirror's data: ./mb bootstrap --recreate (or rebuild from the database: ./mb reindex)"
+  fi
   info "restoring the Solr collections from the downloaded archives"
   podman exec "$(ctr search)" load-backup-archives
 }
@@ -285,28 +283,38 @@ cmd_prune_dumps() {
 }
 
 cmd_bootstrap() {
-  local import_args=()
+  local recreate=0 p=$COMPOSE_PROJECT_NAME
   case "${1:-}" in
     "") ;;
-    --recreate) import_args=(--recreate) ;;
+    --recreate) recreate=1 ;;
     *) die "usage: ./mb bootstrap [--recreate]" ;;
   esac
 
   compose build
-  compose up -d db valkey search
+  # Creates the volumes on first use; harmless when already running.
+  compose up -d db valkey search >/dev/null
   wait_for_db
-  if db_exists && [[ ${#import_args[@]} -eq 0 ]]; then
+  if db_exists && ((!recreate)); then
     die "the mirror already has a database; to replace it with the newest dump: ./mb bootstrap --recreate"
   fi
 
+  # Download first: if this fails, an existing mirror is still intact.
   cmd_fetch all
-  cmd_import_db "${import_args[@]}"
+
+  if ((recreate)); then
+    info "removing the containers, the database and the search indexes"
+    compose down
+    podman volume rm "${p}_pgdata" "${p}_solrdata"
+    compose up -d db valkey search >/dev/null
+  fi
+
+  cmd_import_db
   cmd_load_search
   cmd_sir_setup
   cmd_up
   wait_for_web
   cmd_smoke
-  info "bootstrap complete. Downloaded archives can be removed with: ./mb prune-dumps"
+  info "bootstrap complete. The downloaded archives can be removed with: ./mb prune-dumps"
 }
 
 # --- operation -----------------------------------------------------------------
@@ -519,12 +527,13 @@ Replication (needs a MetaBrainz access token)
 
 First setup and refresh
   bootstrap [--recreate]
-                      Everything below in order, then up and smoke
+                      Everything below in order, then up and smoke.
+                      --recreate replaces an existing mirror with the newest
+                      dump (database and indexes are deleted and rebuilt)
   build               Build or pull the images
   fetch [db|search]   Download the newest search index archives and the
                       database dump of the same day
-  import-db [--recreate]
-                      Create the database from the downloaded dump
+  import-db           Create the database from the downloaded dump
   load-search         Restore the search indexes from the downloaded archives
   sir-setup           Install the indexer's schema and trigger in the database
   prune-dumps         Delete the downloaded dumps and archives (about 80 GB)
